@@ -44,11 +44,12 @@ fetch_one() {
         fi
         echo "==> Downloading ${repo} -> ${target_dir}"
         "$PYTHON_BIN" - "$repo" "$target_dir" <<'PY'
-import sys
+import os, sys
 from huggingface_hub import snapshot_download
 
 repo_id, local_dir = sys.argv[1], sys.argv[2]
-snapshot_download(repo_id=repo_id, local_dir=local_dir)
+token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or os.environ.get("LSTT_DIARIZATION_HF_TOKEN") or None
+snapshot_download(repo_id=repo_id, local_dir=local_dir, token=token)
 print(f"Downloaded {repo_id} to {local_dir}")
 PY
         idx=$((idx + 1))

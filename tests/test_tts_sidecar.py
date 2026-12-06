@@ -383,3 +383,31 @@ def test_crash_recovery_returns_retryable_and_reloads_on_next_request(
     assert sr == 24000 and len(pcm) > 0
     assert mgr.snapshot()["orpheus"]["state"] == "ready"
     assert mgr.snapshot()["orpheus"]["loads_total"] == 2
+
+
+def test_sidecar_forwards_diarization_hf_token_as_hf_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gated TTS repos (e.g. canopylabs/orpheus-3b-0.1-ft) need HF_TOKEN in the
+    sidecar subprocess environment; forward settings.diarization_hf_token when
+    HF_TOKEN is not explicitly set."""
+    settings, _ = _seed_active_engines(tmp_path, monkeypatch)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    monkeypatch.delenv("LSTT_DIARIZATION_HF_TOKEN", raising=False)
+    settings = settings.model_copy(update={"diarization_hf_token": "hf_test_token_value"})
+
+    captured_env: dict[str, str] = {}
+    real_popen = tts_sidecar.subprocess.Popen
+
+    def spy_popen(*args, **kwargs):
+        captured_env.update(kwargs.get("env") or {})
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(tts_sidecar.subprocess, "Popen", spy_popen)
+
+    mgr = tts_sidecar.get_manager()
+    spec = tts_models.resolve("orpheus-3b")
+    pcm, sr = mgr.synthesize_single(settings, spec, text="Token check", voice="tara")
+    assert sr == 24000 and len(pcm) > 0
+    assert captured_env.get("HF_TOKEN") == "hf_test_token_value"

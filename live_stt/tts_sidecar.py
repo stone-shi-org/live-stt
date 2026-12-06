@@ -922,6 +922,18 @@ class TTSSidecarManager:
         env = os.environ.copy()
         env["HF_HOME"] = _writable_hf_home(settings)
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        # Forward configured Hugging Face token (e.g. LSTT_DIARIZATION_HF_TOKEN
+        # or runtime Settings override) so gated TTS repos such as
+        # canopylabs/orpheus-3b-0.1-ft authenticate automatically without
+        # requiring a separate HF_TOKEN env var.
+        if not env.get("HF_TOKEN"):
+            hf_token = (
+                env.get("HUGGING_FACE_HUB_TOKEN")
+                or getattr(settings, "diarization_hf_token", None)
+                or env.get("LSTT_DIARIZATION_HF_TOKEN")
+            )
+            if hf_token:
+                env["HF_TOKEN"] = str(hf_token)
 
         try:
             log = open(Path(workdir) / "server.log", "wb")  # noqa: SIM115
