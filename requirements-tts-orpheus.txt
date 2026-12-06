@@ -1,0 +1,15 @@
+# Orpheus 3B expressive GPU TTS engine (LS-21: live_stt/tts_plugins/orpheus.py,
+# model key "orpheus-3b", backend "orpheus:cuda").
+# Installed at RUNTIME into an isolated per-engine venv via
+# POST /api/backends/install {"engine": "orpheus", "flavor": "cuda"} (or
+# POST /api/tts-engines/install {"engine": "orpheus"}).
+#
+# Uses direct Hugging Face transformers (BF16 + SDPA) + hubertsiuzdak/snac_24khz
+# instead of vLLM so VRAM stays bounded (~7-10 GB on RTX 3090) and coexists
+# cleanly with live-stt's shared-GPU VRAM admission.
+torch>=2.5.0
+transformers>=4.49.0
+accelerate>=1.0.0
+snac>=1.2.1
+huggingface_hub>=0.26.0
+numpy>=1.26.0

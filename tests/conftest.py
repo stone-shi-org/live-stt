@@ -42,6 +42,9 @@ def _offline_safety(monkeypatch: pytest.MonkeyPatch) -> None:
     # tests/fakes/fake_nemo_speech.py explicitly).
     monkeypatch.delenv("LSTT_NEMOTRON_BIN", raising=False)
     monkeypatch.delenv("LSTT_NEMOTRON_MODELS_DIR", raising=False)
+    # LS-21: same offline isolation for GPU TTS model & voice clip directories.
+    monkeypatch.delenv("LSTT_TTS_MODELS_DIR", raising=False)
+    monkeypatch.setenv("LSTT_TTS_VOICES_DIR", "/nonexistent-lstt-tts-voices-dir")
     # A real HF token lives in this dev host's shell env (~/.secrets/huggingface.env,
     # sourced from .zshenv -- see CLAUDE.md) so ad-hoc diarization runs don't need
     # it typed in. Settings(_env_file=None) only skips the .env FILE, not real
@@ -75,11 +78,13 @@ def fixtures_dir() -> str:
 
 @pytest.fixture(autouse=True)
 def _clear_worker_pool_fixture():
-    from live_stt import vram
+    from live_stt import tts_sidecar, vram
     from live_stt.worker_pool import clear_worker_pool
 
     clear_worker_pool()
     vram.clear_reservations()
+    tts_sidecar.get_manager().reset_for_tests()
     yield
+    tts_sidecar.get_manager().reset_for_tests()
     clear_worker_pool()
     vram.clear_reservations()

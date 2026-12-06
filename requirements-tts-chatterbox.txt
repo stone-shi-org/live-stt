@@ -1,0 +1,13 @@
+# Chatterbox expressive & multilingual cloning GPU TTS engine (LS-21:
+# live_stt/tts_plugins/chatterbox.py, model key "chatterbox", backend "chatterbox:cuda").
+# Installed at RUNTIME into an isolated per-engine venv via
+# POST /api/backends/install {"engine": "chatterbox", "flavor": "cuda"} (or
+# POST /api/tts-engines/install {"engine": "chatterbox"}).
+#
+# Isolated venv protects the server and other TTS engines from chatterbox-tts's
+# stricter transitive dependency pins.
+torch>=2.5.0
+torchaudio>=2.5.0
+chatterbox-tts>=0.1.2
+soundfile>=0.12.1
+huggingface_hub>=0.26.0

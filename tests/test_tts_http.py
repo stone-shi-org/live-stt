@@ -200,7 +200,7 @@ def test_happy_path_non_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_fake_kokoro(monkeypatch)
     settings = Settings(_env_file=None, tts_in_subprocess=False)
     tracker = TTSSessionTracker()
-    status, body, ct, _ = tts_http.handle_speech_request(
+    status, body, ct, headers = tts_http.handle_speech_request(
         content_type="application/json",
         body=json.dumps({"input": "Testing speech synthesis.", "response_format": "wav"}).encode(),
         settings=settings,
@@ -210,8 +210,36 @@ def test_happy_path_non_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ct == "audio/wav"
     assert isinstance(body, bytes)
     assert body.startswith(b"RIFF")
+    assert int(headers["X-Audio-Duration-Ms"]) > 0
     assert tracker.completed_total == 1
     assert tracker.active == 0
+
+
+def test_dialogue_only_model_rejected_on_single_turn_endpoint() -> None:
+    settings = Settings(_env_file=None)
+    tracker = TTSSessionTracker()
+    for model_key in ("dia-1.6b", "moss-ttsd-8b", "vibevoice-7b"):
+        status, body, _, _ = tts_http.handle_speech_request(
+            content_type="application/json",
+            body=json.dumps({"input": "Hello", "model": model_key}).encode(),
+            settings=settings,
+            tracker=tracker,
+        )
+        assert status == 400
+        assert b"/v1/audio/speech/dialogue" in body
+
+
+def test_invalid_instructions_type_rejected_with_400() -> None:
+    settings = Settings(_env_file=None)
+    tracker = TTSSessionTracker()
+    status, body, _, _ = tts_http.handle_speech_request(
+        content_type="application/json",
+        body=json.dumps({"input": "Hello", "instructions": 123}).encode(),
+        settings=settings,
+        tracker=tracker,
+    )
+    assert status == 400
+    assert b"instructions" in body
 
 
 def test_happy_path_streaming(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -401,6 +429,7 @@ async def test_live_http_server_speech_endpoint(monkeypatch: pytest.MonkeyPatch)
         with urllib.request.urlopen(req, timeout=5) as resp:
             assert resp.status == 200
             assert resp.headers.get("Content-Type") == "audio/wav"
+            assert int(resp.headers.get("X-Audio-Duration-Ms", "0")) > 0
             data = resp.read()
             assert data.startswith(b"RIFF")
     finally:

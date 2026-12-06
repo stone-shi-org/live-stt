@@ -101,8 +101,41 @@ def test_check_for_upgrades_installs_when_missing_and_enabled(
 
     monkeypatch.setattr(installer, "install", fake_install)
     results = upgrade_checker.check_for_upgrades(conn, str(tmp_path), auto_upgrade_enabled=True)
-    assert all(r.action == "installed" for r in results)
-    assert len(calls) == len(BACKENDS)
+    auto_keys = {k for k, spec in BACKENDS.items() if spec.auto_upgrade}
+    opt_in_keys = {k for k, spec in BACKENDS.items() if not spec.auto_upgrade}
+    assert set(calls) == auto_keys
+    for r in results:
+        if (r.engine, r.flavor) in auto_keys:
+            assert r.action == "installed"
+        else:
+            assert (r.engine, r.flavor) in opt_in_keys
+            assert r.action == "skipped_opt_in"
+
+
+def test_check_for_upgrades_upgrades_already_installed_opt_in_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    conn = db.connect(":memory:")
+    installer.ensure_schema(conn)
+    conn.execute(
+        "INSERT INTO installed_backends VALUES (?,?,?,?,?,?,1)",
+        ("orpheus", "cuda", "v0-old", "sha-old", str(tmp_path / "old"), "2024-01-01T00:00:00+00:00"),
+    )
+    conn.commit()
+    calls: list[tuple[str, str]] = []
+
+    def fake_install(conn_, install_root, engine, flavor):
+        calls.append((engine, flavor))
+        spec = BACKENDS[(engine, flavor)]
+        return installer.InstalledBackend(
+            engine, flavor, spec.pinned_version, spec.sha256 or spec.image_digest, "/fake/path", "now", False
+        )
+
+    monkeypatch.setattr(installer, "install", fake_install)
+    results = upgrade_checker.check_for_upgrades(conn, str(tmp_path), auto_upgrade_enabled=True)
+    assert ("orpheus", "cuda") in calls
+    orpheus_result = next(r for r in results if r.engine == "orpheus" and r.flavor == "cuda")
+    assert orpheus_result.action == "installed"
 
 
 def test_check_for_upgrades_reports_failed_installs_without_raising(
@@ -115,8 +148,12 @@ def test_check_for_upgrades_reports_failed_installs_without_raising(
 
     monkeypatch.setattr(installer, "install", fake_install)
     results = upgrade_checker.check_for_upgrades(conn, str(tmp_path), auto_upgrade_enabled=True)
-    assert all(r.action == "failed" for r in results)
-    assert all("network unreachable" in r.detail for r in results)
+    auto_results = [r for r in results if BACKENDS[(r.engine, r.flavor)].auto_upgrade]
+    opt_in_results = [r for r in results if not BACKENDS[(r.engine, r.flavor)].auto_upgrade]
+    assert auto_results
+    assert all(r.action == "failed" for r in auto_results)
+    assert all("network unreachable" in r.detail for r in auto_results)
+    assert all(r.action == "skipped_opt_in" for r in opt_in_results)
 
 
 def test_fetch_upstream_latest_tag_returns_none_on_network_failure(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,0 +1,13 @@
+# Dia 1.6B native 2-speaker dialogue GPU TTS engine (LS-21:
+# live_stt/tts_plugins/dia.py, model key "dia-1.6b", backend "dia:cuda").
+# Installed at RUNTIME into an isolated per-engine venv via
+# POST /api/backends/install {"engine": "dia", "flavor": "cuda"} (or
+# POST /api/tts-engines/install {"engine": "dia"}).
+#
+# Requires transformers>=4.53.0 for DiaForConditionalGeneration (nari-labs/Dia-1.6B-0626).
+torch>=2.5.0
+transformers>=4.53.0
+accelerate>=1.0.0
+soundfile>=0.12.1
+huggingface_hub>=0.26.0
+numpy>=1.26.0

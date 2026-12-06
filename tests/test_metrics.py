@@ -36,6 +36,15 @@ EXPECTED_METRICS = {
     "live_stt_tts_sessions_active",
     "live_stt_tts_requests_total",
     "live_stt_tts_chars_total",
+    "live_stt_tts_sidecar_state",
+    "live_stt_tts_sidecar_vram_mb",
+    "live_stt_tts_queue_depth",
+    "live_stt_tts_preemptions_total",
+    "live_stt_tts_requeues_total",
+    "live_stt_tts_sidecar_events_total",
+    "live_stt_tts_synthesis_duration_seconds",
+    "live_stt_tts_audio_seconds_total",
+    "live_stt_tts_rtf",
 }
 
 
@@ -167,10 +176,14 @@ async def test_stats_web_page_endpoint() -> None:
                 assert 'id="valTranscribeActive"' in html_body
                 assert 'id="valTranscribeTotals"' in html_body
                 assert 'id="transcribeActiveTbody"' in html_body
-                # TTS (POST /v1/audio/speech) cards + live table + config row
+                # TTS (POST /v1/audio/speech + /v1/audio/speech/dialogue) cards + live table + config row
                 assert 'id="valTtsActive"' in html_body
                 assert 'id="valTtsTotals"' in html_body
                 assert 'id="ttsActiveTbody"' in html_body
+                assert 'id="ttsSidecarsTbody"' in html_body
+                assert 'id="ttsRecentTbody"' in html_body
+                assert 'id="ttsVoicesBody"' in html_body
+                assert "/v1/audio/speech/dialogue" in html_body
                 assert 'id="cfgTtsModel"' in html_body
                 # Supported Models by Service section (Live Call / Batch
                 # Transcript / Diarization / TTS), driven by /v1/models.
@@ -275,16 +288,26 @@ async def test_stats_json_endpoint_includes_gpu_and_diarization() -> None:
             "rejected_capacity_total": 0,
             "active_requests": [],
         }
-        # tts_sessions (live_stt/tts_sessions.py)
-        assert doc["tts"] == {
-            "active": 0,
-            "completed_total": 0,
-            "failed_total": 0,
-            "rejected_vram_total": 0,
-            "rejected_capacity_total": 0,
-            "active_requests": [],
-            "warm_worker": None,
+        # tts_sessions + LS-21 GPU sidecars (live_stt/tts_sessions.py + tts_sidecar.py)
+        assert doc["tts"]["active"] == 0
+        assert doc["tts"]["completed_total"] == 0
+        assert doc["tts"]["failed_total"] == 0
+        assert doc["tts"]["rejected_vram_total"] == 0
+        assert doc["tts"]["rejected_capacity_total"] == 0
+        assert doc["tts"]["active_requests"] == []
+        assert doc["tts"]["warm_worker"] is None
+        assert doc["tts"]["queue_depth"] == 0
+        assert doc["tts"]["preemptions_total"] == 0
+        assert doc["tts"]["recent_requests"] == []
+        assert set(doc["tts"]["sidecars"]) == {
+            "orpheus",
+            "qwen3_tts",
+            "chatterbox",
+            "dia",
+            "moss_ttsd",
+            "vibevoice",
         }
+        assert all(s["state"] == "unloaded" for s in doc["tts"]["sidecars"].values())
         # Warmed / standby workers (LS-12)
         assert doc["stt_worker_pool"] == {
             "standby_workers": [],
@@ -517,7 +540,9 @@ async def test_v1_models_endpoint_lists_asr_and_diarization_and_tts_models() -> 
             assert entry["default"] == (key == settings.diarization_model)
         assert sum(e["default"] for e in by_id.values() if e["type"] == "diarization") == 1
 
-        # Every TTS model in the registry is present, typed correctly, with default marked
+        # Every TTS model in the registry is present, typed correctly, with LS-21
+        # capability discovery fields (mode, max_speakers, voices, instructions,
+        # tags, vram_mb, exclusive_vram, installed, active, activatable).
         for key, spec in tts_models.TTS_MODELS.items():
             assert key in by_id
             entry = by_id[key]
@@ -528,6 +553,13 @@ async def test_v1_models_endpoint_lists_asr_and_diarization_and_tts_models() -> 
             assert entry["default_voice"] == spec.default_voice
             assert entry["supports_streaming"] == spec.supports_streaming
             assert entry["default"] == (key == settings.tts_model)
+            assert entry["mode"] == spec.mode
+            assert entry["max_speakers"] == spec.max_speakers
+            assert entry["supports_instructions"] == spec.supports_instructions
+            assert entry["supports_tags"] == list(spec.supports_tags)
+            assert entry["exclusive_vram"] == spec.exclusive_vram
+            assert "installed" in entry and "active" in entry and "activatable" in entry
+            assert "unsupported_reason" in entry and "voices" in entry and "vram_mb" in entry
         assert sum(e["default"] for e in by_id.values() if e["type"] == "tts") == 1
     finally:
         server.shutdown()

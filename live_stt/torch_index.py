@@ -29,7 +29,20 @@ def pip_index_args() -> list[str]:
 # Engines whose dependency tree contains torch -- only these are sensitive to the
 # index above. (piper is onnxruntime, unaffected, so it must never be reinstalled
 # just because the torch index changed.)
-TORCH_ENGINES = frozenset({"pyannote", "nemo_sortformer", "kokoro"})
+TORCH_ENGINES = frozenset(
+    {
+        "pyannote",
+        "nemo_sortformer",
+        "kokoro",
+        # LS-21 RTX 3090 GPU TTS engines:
+        "orpheus",
+        "qwen3_tts",
+        "chatterbox",
+        "dia",
+        "moss_ttsd",
+        "vibevoice",
+    }
+)
 
 
 def deps_marker(engine: str) -> str:

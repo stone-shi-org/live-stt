@@ -78,6 +78,17 @@ def check_for_upgrades(
                 )
             )
             continue
+        if not spec.auto_upgrade and not installed:
+            results.append(
+                UpgradeResult(
+                    engine,
+                    flavor,
+                    pinned,
+                    "skipped_opt_in",
+                    detail="opt-in backend not installed locally; install manually when needed",
+                )
+            )
+            continue
         try:
             installer.install(conn, install_root, engine, flavor)
             results.append(UpgradeResult(engine, flavor, pinned, "installed"))

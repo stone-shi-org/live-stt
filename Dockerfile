@@ -262,7 +262,10 @@ COPY requirements-diarization.txt requirements-diarization-sortformer.txt ./
 # see tts_installer.py's own docstring for the real silent-fallback bug
 # this closes (an uninstalled engine used to make live_stt/tts.py return
 # a fake sine-wave tone instead of real speech, with no visible error).
-COPY requirements-tts-kokoro.txt requirements-tts-piper.txt ./
+COPY requirements-tts-kokoro.txt requirements-tts-piper.txt \
+     requirements-tts-orpheus.txt requirements-tts-qwen3.txt \
+     requirements-tts-chatterbox.txt requirements-tts-dia.txt \
+     requirements-tts-moss-ttsd.txt requirements-tts-vibevoice.txt ./
 
 ENV LSTT_WORKER_BIN=/app/worker/live_stt_worker \
     LSTT_WORKER_BIN_PARAKEET_TDT=/app/worker/live_stt_worker_parakeet_tdt \

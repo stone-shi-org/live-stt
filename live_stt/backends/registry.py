@@ -103,9 +103,9 @@ _WHISPER_HEADER_URLS["whisper.h"] = f"{_WHISPER_HEADER_BASE}/include/whisper.h"
 
 @dataclass(frozen=True, slots=True)
 class BackendSpec:
-    engine: str  # "parakeet" | "whisper" -- matches live_stt/models.py's ModelSpec.engine values
+    engine: str  # "parakeet" | "whisper" | "nemo_speech" | GPU TTS engines
     flavor: str  # "cpu" | "cuda"
-    source: str  # "github_release" | "oci_image" -- see this module's docstring
+    source: str  # "github_release" | "oci_image" | "python_venv"
 
     # --- source == "github_release" ---
     repo: str = ""  # "owner/name" on github.com
@@ -129,6 +129,11 @@ class BackendSpec:
     # name, e.g. "libwhisper.so.1", not just the fully-versioned real file).
     symlinks: dict[str, str] = field(default_factory=dict)
 
+    # --- source == "python_venv" (LS-21 GPU TTS sidecar engines) ---
+    # Repo-root-relative pinned requirements file (shipped in Dockerfile runtime
+    # stage, installed into an isolated venv under <backends_dir>/<engine>/...).
+    requirements_file: str = ""
+
     # Headers not shipped in the artifact itself (whisper's "bin" release
     # AND its oci_image both lack them) -- fetched separately as raw
     # source text. dest filename -> URL.
@@ -136,15 +141,26 @@ class BackendSpec:
 
     # Filename of the primary shared library live_stt/session.py's runtime
     # dispatch points LD_LIBRARY_PATH at, relative to the installed
-    # directory's top level.
+    # directory's top level (or "venv/bin/python" for python_venv backends).
     lib_filename: str = ""
+
+    # Subsystem category for UI grouping and hardware-gating suggestions.
+    category: str = "asr"  # "asr" | "diarization" | "tts"
+
+    # Minimum CUDA hardware requirements enforced by LS-20 activation gating
+    # (0 / 0.0 = no extra floor beyond having a CUDA GPU).
+    min_vram_mb: int = 0
+    min_compute_cap: float = 0.0
+
+    # Whether periodic auto-upgrade installs this backend when NOT yet installed
+    # locally. Heavy opt-in GPU TTS venvs set this False so enabling
+    # auto_upgrade_enabled on an ASR box never pulls 15+ GB of unused ML wheels;
+    # once installed, a pinned version bump is still eligible for upgrade.
+    auto_upgrade: bool = True
 
     # Wired into worker/CMakeLists.txt's build / live_stt/session.py's
     # runtime dispatch today, vs. registered-and-fetchable-but-not-yet-
-    # consumed by anything. All four entries below are wired as of this
-    # phase; the field is kept (rather than deleted) as a deliberate,
-    # explicit place to land a genuinely-not-yet-wired future entry
-    # without silently implying it works.
+    # consumed by anything.
     wired: bool = False
 
     # Optional install-identity override. By default the on-disk directory and
@@ -256,6 +272,92 @@ BACKENDS: dict[tuple[str, str], BackendSpec] = {
         asset_filename="nemo-speech-0.3.0-linux-x86_64-cuda.tar.gz",
         sha256="eca00a1f67d3ca200ddba11dd71c4f3d67e044cc0939d17d073978e40b995917",
         lib_filename="bin/nemo-speech",
+        category="diarization",
+        wired=True,
+    ),
+    # --- LS-21: 6 RTX-3090-class GPU TTS sidecar engines (isolated per-engine venvs) ---
+    ("orpheus", "cuda"): BackendSpec(
+        engine="orpheus",
+        flavor="cuda",
+        source="python_venv",
+        repo="canopylabs/orpheus-3b-0.1-ft",
+        tag="v1-cu126",
+        requirements_file="requirements-tts-orpheus.txt",
+        lib_filename="venv/bin/python",
+        category="tts",
+        min_vram_mb=10000,
+        min_compute_cap=8.0,
+        auto_upgrade=False,
+        wired=True,
+    ),
+    ("qwen3_tts", "cuda"): BackendSpec(
+        engine="qwen3_tts",
+        flavor="cuda",
+        source="python_venv",
+        repo="Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        tag="v1-cu126",
+        requirements_file="requirements-tts-qwen3.txt",
+        lib_filename="venv/bin/python",
+        category="tts",
+        min_vram_mb=8000,
+        min_compute_cap=8.0,
+        auto_upgrade=False,
+        wired=True,
+    ),
+    ("chatterbox", "cuda"): BackendSpec(
+        engine="chatterbox",
+        flavor="cuda",
+        source="python_venv",
+        repo="ResembleAI/chatterbox",
+        tag="v1-cu126",
+        requirements_file="requirements-tts-chatterbox.txt",
+        lib_filename="venv/bin/python",
+        category="tts",
+        min_vram_mb=8000,
+        min_compute_cap=8.0,
+        auto_upgrade=False,
+        wired=True,
+    ),
+    ("dia", "cuda"): BackendSpec(
+        engine="dia",
+        flavor="cuda",
+        source="python_venv",
+        repo="nari-labs/Dia-1.6B-0626",
+        tag="v1-cu126",
+        requirements_file="requirements-tts-dia.txt",
+        lib_filename="venv/bin/python",
+        category="tts",
+        min_vram_mb=8000,
+        min_compute_cap=8.0,
+        auto_upgrade=False,
+        wired=True,
+    ),
+    ("moss_ttsd", "cuda"): BackendSpec(
+        engine="moss_ttsd",
+        flavor="cuda",
+        source="python_venv",
+        repo="OpenMOSS-Team/MOSS-TTSD-v1.0",
+        tag="v1-cu126",
+        requirements_file="requirements-tts-moss-ttsd.txt",
+        lib_filename="venv/bin/python",
+        category="tts",
+        min_vram_mb=22000,
+        min_compute_cap=8.0,
+        auto_upgrade=False,
+        wired=True,
+    ),
+    ("vibevoice", "cuda"): BackendSpec(
+        engine="vibevoice",
+        flavor="cuda",
+        source="python_venv",
+        repo="vibevoice/VibeVoice-7B-hf",
+        tag="v1-cu126",
+        requirements_file="requirements-tts-vibevoice.txt",
+        lib_filename="venv/bin/python",
+        category="tts",
+        min_vram_mb=20000,
+        min_compute_cap=8.0,
+        auto_upgrade=False,
         wired=True,
     ),
 }

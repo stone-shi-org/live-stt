@@ -33,11 +33,14 @@ from live_stt import (
     diarize_http,
     gpu,
     models,
+    multipart,
     nemotron,
     transcribe_http,
     tts_http,
     tts_installer,
     tts_models,
+    tts_sidecar,
+    tts_voices,
     vram,
 )
 from live_stt.backends import installer
@@ -1504,7 +1507,7 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
                             <div class="outcome-top">
                                 <div class="outcome-name">
                                     <span>🔊</span>
-                                    <span>Speech Synthesis (<code>/v1/audio/speech</code>)</span>
+                                    <span>Speech Synthesis (<code>/v1/audio/speech</code> &amp; <code>/dialogue</code>)</span>
                                 </div>
                                 <span class="outcome-active-badge"><span id="valTtsActive">0</span> in-flight</span>
                             </div>
@@ -1632,6 +1635,45 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
                     </tbody>
                 </table>
             </div>
+
+            <!-- GPU TTS Sidecars & Recent TTS Requests (LS-21) -->
+            <div class="section-card request-table-card" id="ttsSidecarsCard" style="margin-top: 1.25rem;">
+                <div class="section-title">
+                    <span>🎙️ GPU TTS Sidecars &amp; Queue (<code>/v1/audio/speech</code> + <code>/dialogue</code>)</span>
+                    <span class="outcome-active-badge"><span id="valTtsQueueDepth">0</span> queued · <span id="valTtsPreemptions">0</span> preemptions</span>
+                </div>
+                <table class="kv-table" id="ttsSidecarsTable">
+                    <thead>
+                        <tr>
+                            <td class="kv-key">Model</td>
+                            <td class="kv-key">State</td>
+                            <td class="kv-key">VRAM</td>
+                            <td class="kv-key">Queue / Preempts</td>
+                            <td class="kv-key">Last RTF</td>
+                        </tr>
+                    </thead>
+                    <tbody id="ttsSidecarsTbody">
+                        <tr><td colspan="5" class="card-subtext">All GPU TTS sidecars unloaded</td></tr>
+                    </tbody>
+                </table>
+                <div class="section-title" style="margin-top: 1rem;">
+                    <span>📋 Recent TTS Requests (Usage Only — No Text)</span>
+                </div>
+                <table class="kv-table" id="ttsRecentTable">
+                    <thead>
+                        <tr>
+                            <td class="kv-key">Model</td>
+                            <td class="kv-key">Mode</td>
+                            <td class="kv-key">Audio / Wall</td>
+                            <td class="kv-key">RTF</td>
+                            <td class="kv-key">Outcome</td>
+                        </tr>
+                    </thead>
+                    <tbody id="ttsRecentTbody">
+                        <tr><td colspan="5" class="card-subtext">No recent TTS requests</td></tr>
+                    </tbody>
+                </table>
+            </div>
         </div>
 
         <!-- TAB 2: MODELS & ENDPOINTS -->
@@ -1738,6 +1780,7 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
                     </div>
                     <div class="service-row-badges">
                         <code class="endpoint-chip chip-http">POST /v1/audio/speech</code>
+                        <code class="endpoint-chip chip-http">POST /v1/audio/speech/dialogue</code>
                         <span class="tag-chip tag-tts">TTS Engine</span>
                     </div>
                 </div>
@@ -1971,15 +2014,40 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
                     <span>🔊 Text-to-Speech Engines</span>
                 </div>
                 <p style="color:var(--text-muted);font-size:0.85rem;margin-bottom:1rem;">
-                    Text-to-speech engine dependency trees (kokoro, piper). Install once per deployment under mounted data volume.
+                    Lightweight engines (<code>kokoro</code>, <code>piper</code>) and RTX 3090-class expressive &amp; multi-speaker GPU TTS engines (isolated per-engine venvs with LS-20 hardware-gated activation).
                 </p>
                 <div id="ttsBanner"></div>
                 <table class="settings-table">
                     <thead>
-                        <tr><th>Engine</th><th>Requirements file</th><th>Installed</th><th>Actions</th></tr>
+                        <tr><th>Engine / Model</th><th>Mode &amp; VRAM</th><th>Requirements</th><th>Hardware</th><th>Status</th><th>Actions</th></tr>
                     </thead>
                     <tbody id="ttsBody">
-                        <tr><td colspan="4" class="card-subtext">Loading TTS engines...</td></tr>
+                        <tr><td colspan="6" class="card-subtext">Loading TTS engines...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <!-- TTS Reference Voices (LS-21) -->
+            <div class="section-card">
+                <div class="section-title">
+                    <span>🗣️ TTS Reference Voices (<code>/models/tts-voices/</code>)</span>
+                </div>
+                <p style="color:var(--text-muted);font-size:0.85rem;margin-bottom:1rem;">
+                    3–15 s WAV clips (+ optional transcripts) for zero-shot voice cloning and multi-speaker anchors (<code>qwen3-tts-1.7b</code>, <code>chatterbox</code>, <code>dia-1.6b</code>, <code>moss-ttsd-8b</code>, <code>vibevoice-7b</code>).
+                </p>
+                <div id="ttsVoicesBanner"></div>
+                <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;margin-bottom:0.85rem;">
+                    <input type="text" id="voiceUploadId" placeholder="voice_id (e.g. host_a)" style="width:170px;" />
+                    <input type="text" id="voiceUploadTranscript" placeholder="Optional clip transcript (recommended for Dia/Qwen3)" style="flex:1;min-width:220px;" />
+                    <input type="file" id="voiceUploadFile" accept="audio/wav,.wav" />
+                    <button onclick="uploadTtsVoice()">Upload WAV</button>
+                </div>
+                <table class="settings-table">
+                    <thead>
+                        <tr><th>Voice ID</th><th>Duration</th><th>Sample Rate</th><th>Transcript</th><th>Source</th><th>Actions</th></tr>
+                    </thead>
+                    <tbody id="ttsVoicesBody">
+                        <tr><td colspan="6" class="card-subtext">Loading reference voices...</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -2299,8 +2367,53 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
                     ttsTbody.innerHTML = '<tr><td colspan="3" class="card-subtext">No active TTS requests</td></tr>';
                 } else {
                     ttsTbody.innerHTML = activeTtsRequests.map(r =>
-                        `<tr><td class="kv-val col-id">#${r.id}</td><td class="kv-val col-elapsed">${r.elapsed_sec.toFixed(1)}s</td><td class="kv-val col-info">${r.model} (${r.voice || '-'})</td></tr>`
+                        `<tr><td class="kv-val col-id">#${r.id}</td><td class="kv-val col-elapsed">${r.elapsed_sec.toFixed(1)}s</td><td class="kv-val col-info">${r.model} (${r.mode || 'single'} · ${r.voice || '-'})</td></tr>`
                     ).join('');
+                }
+
+                // GPU TTS Sidecars & Recent TTS Requests (LS-21)
+                const valTtsQ = document.getElementById('valTtsQueueDepth');
+                if (valTtsQ) valTtsQ.innerText = tts.queue_depth ?? 0;
+                const valTtsP = document.getElementById('valTtsPreemptions');
+                if (valTtsP) valTtsP.innerText = tts.preemptions_total ?? 0;
+                const sidecarsBody = document.getElementById('ttsSidecarsTbody');
+                if (sidecarsBody) {
+                    const scEntries = Object.entries(tts.sidecars || {});
+                    if (scEntries.length === 0) {
+                        sidecarsBody.innerHTML = '<tr><td colspan="5" class="card-subtext">All GPU TTS sidecars unloaded</td></tr>';
+                    } else {
+                        sidecarsBody.innerHTML = scEntries.map(([eng, sc]) => {
+                            const vramStr = sc.vram_mb ? `${(sc.vram_mb / 1024).toFixed(1)} GB` : '-';
+                            const rtfStr = sc.last_rtf != null ? `${sc.last_rtf.toFixed(2)}x` : '-';
+                            const stateStr = sc.state + (sc.pid ? ` (#${sc.pid})` : '');
+                            return `<tr>` +
+                                `<td class="kv-val"><code>${escapeHtml(sc.model || eng)}</code>${sc.exclusive_vram ? ' <span class="model-badge">exclusive</span>' : ''}</td>` +
+                                `<td class="kv-val">${escapeHtml(stateStr)}</td>` +
+                                `<td class="kv-val">${vramStr}</td>` +
+                                `<td class="kv-val">${sc.queue_depth ?? 0} q · ${sc.preemptions_total ?? 0} preempt</td>` +
+                                `<td class="kv-val">${rtfStr}</td>` +
+                                `</tr>`;
+                        }).join('');
+                    }
+                }
+                const recentBody = document.getElementById('ttsRecentTbody');
+                if (recentBody) {
+                    const recentList = tts.recent_requests || [];
+                    if (recentList.length === 0) {
+                        recentBody.innerHTML = '<tr><td colspan="5" class="card-subtext">No recent TTS requests</td></tr>';
+                    } else {
+                        recentBody.innerHTML = recentList.slice(0, 10).map(r => {
+                            const durStr = (r.audio_seconds != null ? `${r.audio_seconds.toFixed(1)}s` : '-') + ` / ${Number(r.duration_s || 0).toFixed(2)}s`;
+                            const rtfStr = r.rtf != null ? `${r.rtf.toFixed(2)}x` : '-';
+                            return `<tr>` +
+                                `<td class="kv-val"><code>${escapeHtml(r.model || '-')}</code></td>` +
+                                `<td class="kv-val">${escapeHtml(r.mode || 'single')}</td>` +
+                                `<td class="kv-val">${durStr}</td>` +
+                                `<td class="kv-val">${rtfStr}</td>` +
+                                `<td class="kv-val">${escapeHtml(r.outcome || '-')}</td>` +
+                                `</tr>`;
+                        }).join('');
+                    }
                 }
 
                 // Warmed / Standby Workers (LS-12)
@@ -2470,8 +2583,14 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
                     ttsModels.length
                         ? ttsModels.map(m => modelRow(m, [
                               m.default && 'default',
-                              m.engine,
+                              m.mode && m.mode,
+                              m.max_speakers > 1 && `up to ${m.max_speakers} speakers`,
+                              m.exclusive_vram && 'exclusive VRAM',
+                              m.vram_mb > 0 && `${(m.vram_mb / 1024).toFixed(1)} GB VRAM`,
+                              m.supports_instructions && 'instructions',
+                              m.supports_tags && m.supports_tags.length > 0 && 'tags',
                               m.supports_streaming && 'streaming',
+                              m.activatable === false && 'unsupported',
                           ])).join('')
                         : noModelsRow;
             } else {
@@ -2547,7 +2666,14 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
                 id: "tts",
                 name: "Text-to-Speech (TTS)",
                 icon: "🔊",
-                keys: ["tts_model", "tts_voice", "tts_device", "tts_idle_timeout_sec", "tts_in_subprocess", "tts_deps_dir"]
+                keys: [
+                    "tts_model", "tts_voice", "tts_device", "tts_idle_timeout_sec",
+                    "tts_in_subprocess", "tts_deps_dir", "tts_models_dir", "tts_voices_dir",
+                    "tts_sidecar_idle_timeout_sec", "tts_sidecar_ready_timeout_sec",
+                    "tts_exclusive_job_timeout_sec", "tts_exclusive_vram_margin_mb",
+                    "tts_preempt_wait_sec", "tts_dialogue_max_chars",
+                    "tts_moss_quantization", "tts_vibevoice_quantization", "tts_vibevoice_repo"
+                ]
             },
             {
                 id: "system",
@@ -2945,6 +3071,25 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
                 showTtsBanner('err', doc.error || 'install failed');
             }
             await loadTtsEngines();
+            await loadBackends();
+        }
+
+        async function activateTtsEngine(engine) {
+            const resp = await fetch('/api/tts-engines/activate', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({engine}),
+            });
+            const doc = await resp.json();
+            if (resp.ok) {
+                showTtsBanner('ok', `Activated ${engine}:cuda. Ready for synthesis.`);
+            } else {
+                showTtsBanner('err', doc.error || 'activate failed');
+                showBackendErrorDialog(engine, 'cuda', doc);
+            }
+            await loadTtsEngines();
+            await loadBackends();
+            await updateDashboard();
         }
 
         async function loadTtsEngines() {
@@ -2952,13 +3097,94 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
             const doc = await resp.json();
             const tbody = document.getElementById('ttsBody');
             const rows = Object.entries(doc.engines || {}).map(([engine, info]) => {
-                const installBtn = info.installed
-                    ? ''
-                    : `<button onclick="installTtsEngine('${engine}')">Install</button>`;
-                return `<tr><td><code>${engine}</code></td><td>${info.requirements_file}</td>` +
-                    `<td>${info.installed ? 'yes' : 'no'}</td><td>${installBtn}</td></tr>`;
+                const modeBadge = `<span class="model-badge">${escapeHtml(info.mode || 'single')}</span>` +
+                    (info.exclusive_vram ? ' <span class="model-badge">exclusive</span>' : '') +
+                    (info.vram_mb ? ` <span class="card-subtext">${(info.vram_mb / 1024).toFixed(1)} GB</span>` : '');
+                const hwCell = info.activatable === false
+                    ? `<span class="model-badge badge-unavail" title="${escapeHtml(info.unsupported_reason || '')}">unsupported</span>` +
+                      `<div class="card-subtext" style="font-size:0.74rem;color:#fca5a5;margin-top:0.2rem;">${escapeHtml(info.unsupported_reason || '')}</div>`
+                    : `<span class="model-badge">compatible</span>`;
+                const statusText = info.active ? 'active' : (info.installed ? 'installed (inactive)' : 'not installed');
+                const btns = [];
+                if (!info.installed) {
+                    btns.push(`<button onclick="installTtsEngine('${engine}')">Install</button>`);
+                }
+                if (info.requires_backend_activation && !info.active && (info.installed || info.activatable === false)) {
+                    btns.push(`<button onclick="activateTtsEngine('${engine}')" title="${escapeHtml(info.unsupported_reason || '')}">Activate</button>`);
+                }
+                return `<tr>` +
+                    `<td><code>${escapeHtml(engine)}</code><div class="card-subtext">${escapeHtml(info.id || '')}</div></td>` +
+                    `<td>${modeBadge}</td>` +
+                    `<td><code>${escapeHtml(info.requirements_file || '-')}</code></td>` +
+                    `<td>${hwCell}</td>` +
+                    `<td>${statusText}</td>` +
+                    `<td>${btns.join(' ')}</td>` +
+                    `</tr>`;
             });
-            tbody.innerHTML = rows.join('') || '<tr><td colspan="4" class="card-subtext">No TTS engines registered.</td></tr>';
+            tbody.innerHTML = rows.join('') || '<tr><td colspan="6" class="card-subtext">No TTS engines registered.</td></tr>';
+        }
+
+        function showTtsVoicesBanner(kind, text) {
+            const b = document.getElementById('ttsVoicesBanner');
+            if (!b) return;
+            b.className = kind;
+            b.innerText = text;
+        }
+
+        async function loadTtsVoices() {
+            const tbody = document.getElementById('ttsVoicesBody');
+            if (!tbody) return;
+            const resp = await fetch('/api/tts-voices');
+            const doc = await resp.json();
+            const rows = (doc.voices || []).map((v) =>
+                `<tr>` +
+                `<td><code>${escapeHtml(v.id)}</code></td>` +
+                `<td>${Number(v.duration_sec || 0).toFixed(1)}s</td>` +
+                `<td>${v.sample_rate || '-'} Hz</td>` +
+                `<td>${v.has_transcript ? 'yes' : 'no'}</td>` +
+                `<td>${escapeHtml(v.source || '-')}</td>` +
+                `<td><button onclick="deleteTtsVoice('${escapeHtml(v.id)}')">Delete</button></td>` +
+                `</tr>`
+            );
+            tbody.innerHTML = rows.join('') || '<tr><td colspan="6" class="card-subtext">No reference voice clips uploaded yet.</td></tr>';
+        }
+
+        async function uploadTtsVoice() {
+            const idInput = document.getElementById('voiceUploadId');
+            const trInput = document.getElementById('voiceUploadTranscript');
+            const fileInput = document.getElementById('voiceUploadFile');
+            if (!idInput || !fileInput || !fileInput.files || !fileInput.files.length) {
+                showTtsVoicesBanner('err', 'Select a WAV file and enter a voice_id.');
+                return;
+            }
+            const form = new FormData();
+            form.append('voice_id', idInput.value.trim());
+            if (trInput && trInput.value.trim()) form.append('transcript', trInput.value.trim());
+            form.append('file', fileInput.files[0]);
+            const resp = await fetch('/api/tts-voices', { method: 'POST', body: form });
+            const doc = await resp.json();
+            if (resp.ok) {
+                showTtsVoicesBanner('ok', `Uploaded voice '${doc.voice.id}' (${doc.voice.duration_sec}s)`);
+                idInput.value = '';
+                if (trInput) trInput.value = '';
+                fileInput.value = '';
+                await loadTtsVoices();
+                await loadTtsEngines();
+            } else {
+                showTtsVoicesBanner('err', doc.error || 'upload failed');
+            }
+        }
+
+        async function deleteTtsVoice(voiceId) {
+            const resp = await fetch('/api/tts-voices/' + encodeURIComponent(voiceId), { method: 'DELETE' });
+            const doc = await resp.json();
+            if (resp.ok) {
+                showTtsVoicesBanner('ok', `Deleted voice '${voiceId}'`);
+                await loadTtsVoices();
+                await loadTtsEngines();
+            } else {
+                showTtsVoicesBanner('err', doc.error || 'delete failed');
+            }
         }
 
         // Initialize UI
@@ -2969,6 +3195,7 @@ HTML_STATS_PAGE = """<!DOCTYPE html>
         loadBackends();
         loadDiarizationEngines();
         loadTtsEngines();
+        loadTtsVoices();
         setInterval(updateDashboard, 3000);
     </script>
 </body>
@@ -3096,6 +3323,9 @@ def _backends_doc(state: ServerState) -> dict:
                 "flavor": spec.flavor,
                 "repo": spec.repo,
                 "tag": spec.tag,
+                "category": spec.category,
+                "min_vram_mb": spec.min_vram_mb,
+                "min_compute_cap": spec.min_compute_cap,
                 "wired": spec.wired,
                 "activatable": check.activatable,
                 "unsupported_reason": check.unsupported_reason,
@@ -3251,17 +3481,126 @@ def _handle_diarization_engine_install(state: ServerState, body: bytes) -> tuple
     }
 
 
+def _tts_model_discovery(state: ServerState) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Build unified TTS discovery metadata shared by ``GET /api/tts-engines``
+    and ``GET /v1/models`` (LS-21 / IN-96) so the two endpoints never drift."""
+    legacy_status = tts_installer.status(state.settings.tts_deps_dir)
+    installed_backends = (
+        installer.list_installed(state.settings_store.connection)
+        if state.settings_store is not None
+        else []
+    )
+    ref_voice_ids = [v.id for v in tts_voices.list_voices(state.settings)]
+    sidecar_mgr = tts_sidecar.get_manager()
+    sidecar_snaps = sidecar_mgr.snapshot()
+    warm_legacy = (
+        state.tts_worker_manager.snapshot()
+        if getattr(state, "tts_worker_manager", None) is not None
+        else None
+    )
+
+    engines_doc: dict[str, dict[str, Any]] = {}
+    models_list: list[dict[str, Any]] = []
+
+    for spec in tts_models.TTS_MODELS.values():
+        voices = list(spec.supported_voices)
+        if spec.supports_voice_cloning:
+            for vid in ref_voice_ids:
+                if vid not in voices:
+                    voices.append(vid)
+
+        effective_vram_mb = (
+            vram.need_mb(state.settings, spec.key, spec.measured_peak_vram_mb, state.settings.tts_vram_mb)
+            if (spec.measured_peak_vram_mb or 0) > 0
+            else 0
+        )
+
+        if spec.requires_backend_activation:
+            backend_spec = backend_registry.resolve(spec.engine, "cuda")
+            check = installer.check_activation_support(spec.engine, "cuda", state.settings)
+            matching = [b for b in installed_backends if b.engine == spec.engine and b.flavor == "cuda"]
+            is_installed = bool(matching)
+            is_active = any(b.active for b in matching)
+            install_path = matching[-1].path if matching else ""
+            req_file = backend_spec.requirements_file
+            is_stale = False
+            activatable = check.activatable
+            unsupported_reason = check.unsupported_reason
+            loaded = sidecar_snaps.get(spec.engine, {}).get("state") in ("ready", "busy")
+        else:
+            linfo = legacy_status.get(spec.engine, {})
+            is_installed = bool(linfo.get("installed", False))
+            is_active = is_installed
+            install_path = str(linfo.get("path", ""))
+            req_file = str(linfo.get("requirements_file", ""))
+            is_stale = bool(linfo.get("stale", False))
+            activatable = True
+            unsupported_reason = None
+            loaded = bool(warm_legacy) and warm_legacy.get("model") == spec.key
+
+        model_entry: dict[str, Any] = {
+            "id": spec.key,
+            "object": "model",
+            "type": "tts",
+            "default": spec.key == state.settings.tts_model,
+            "engine": spec.engine,
+            "installed": is_installed,
+            "active": is_active,
+            "activatable": activatable,
+            "unsupported_reason": unsupported_reason,
+            "mode": spec.mode,
+            "max_speakers": spec.max_speakers,
+            "voices": voices,
+            "supported_voices": voices,
+            "default_voice": spec.default_voice,
+            "supports_instructions": spec.supports_instructions,
+            "supports_tags": list(spec.supports_tags),
+            "supports_streaming": spec.supports_streaming,
+            "supports_voice_cloning": spec.supports_voice_cloning,
+            "sample_rate": spec.sample_rate,
+            "vram_mb": effective_vram_mb,
+            "measured_peak_vram_mb": spec.measured_peak_vram_mb,
+            "exclusive_vram": spec.exclusive_vram,
+            "loaded": loaded,
+        }
+        models_list.append(model_entry)
+
+        engines_doc[spec.engine] = {
+            "id": spec.key,
+            "engine": spec.engine,
+            "installed": is_installed,
+            "active": is_active,
+            "stale": is_stale,
+            "path": install_path,
+            "requirements_file": req_file,
+            "requires_backend_activation": spec.requires_backend_activation,
+            "activatable": activatable,
+            "unsupported_reason": unsupported_reason,
+            "mode": spec.mode,
+            "max_speakers": spec.max_speakers,
+            "voices": voices,
+            "default_voice": spec.default_voice,
+            "supports_instructions": spec.supports_instructions,
+            "supports_tags": list(spec.supports_tags),
+            "supports_streaming": spec.supports_streaming,
+            "supports_voice_cloning": spec.supports_voice_cloning,
+            "sample_rate": spec.sample_rate,
+            "vram_mb": effective_vram_mb,
+            "exclusive_vram": spec.exclusive_vram,
+            "min_vram_mb": spec.min_vram_mb,
+            "min_compute_cap": spec.min_compute_cap,
+            "loaded": loaded,
+        }
+
+    return engines_doc, models_list
+
+
 def _tts_engines_doc(state: ServerState) -> dict:
-    """GET /api/tts-engines: every KNOWN TTS engine (live_stt/
-    tts_installer.py's REQUIREMENTS_FILES -- "kokoro", "piper") alongside
-    whether its dependency tree has actually been installed into THIS
-    deployment's persistent tts_deps_dir yet. Direct analogue of GET
-    /api/diarization-engines, added for the same reason: before this,
-    neither engine had an install path at all, and live_stt/tts.py used to
-    silently substitute a synthetic tone for real speech when they weren't
-    importable -- see that module's docstring for the real bug this closes.
-    """
-    return {"engines": tts_installer.status(state.settings.tts_deps_dir)}
+    """GET /api/tts-engines: all known TTS engines (legacy kokoro/piper plus
+    LS-21 RTX-3090 GPU TTS engines) with install/activation/hardware-gating and
+    capability discovery metadata (LS-21 / IN-96)."""
+    engines_doc, models_list = _tts_model_discovery(state)
+    return {"engines": engines_doc, "models": models_list}
 
 
 def _handle_tts_engine_install(state: ServerState, body: bytes) -> tuple[int, dict]:
@@ -3271,21 +3610,116 @@ def _handle_tts_engine_install(state: ServerState, body: bytes) -> tuple[int, di
         return 400, {"error": "invalid JSON body"}
     engine = payload.get("engine")
     if not engine:
-        return 400, {"error": "expected a JSON object: {'engine': 'kokoro' | 'piper'}"}
+        known = sorted(set(tts_installer.REQUIREMENTS_FILES) | set(tts_models.GPU_SIDECAR_ENGINES))
+        return 400, {"error": f"expected a JSON object: {{'engine': {' | '.join(known)!r}}}"}
 
-    if engine not in tts_installer.REQUIREMENTS_FILES:
-        return 400, {"error": f"unknown TTS engine {engine!r}; known: {sorted(tts_installer.REQUIREMENTS_FILES)}"}
+    if engine in tts_installer.REQUIREMENTS_FILES:
+        try:
+            result = tts_installer.install(state.settings.tts_deps_dir, engine)
+        except tts_installer.TTSInstallError as exc:
+            return 502, {"error": str(exc)}
+        return 200, {
+            "engine": result.engine,
+            "path": result.path,
+            "already_installed": result.already_installed,
+            "replaced_stale": result.replaced_stale,
+        }
+
+    if engine in tts_models.GPU_SIDECAR_ENGINES:
+        if state.settings_store is None:
+            return 503, {"error": "no settings store configured on this process"}
+        try:
+            installed = installer.install(
+                state.settings_store.connection, state.settings.backends_dir, engine, "cuda"
+            )
+        except KeyError as exc:
+            return 400, {"error": str(exc)}
+        except installer.BackendInstallError as exc:
+            return 502, {"error": str(exc)}
+        return 200, {
+            "engine": installed.engine,
+            "flavor": installed.flavor,
+            "version": installed.version,
+            "path": installed.path,
+            "active": installed.active,
+            "already_installed": False,
+        }
+
+    known = sorted(set(tts_installer.REQUIREMENTS_FILES) | set(tts_models.GPU_SIDECAR_ENGINES))
+    return 400, {"error": f"unknown TTS engine {engine!r}; known: {known}"}
+
+
+def _handle_tts_engine_activate(state: ServerState, body: bytes) -> tuple[int, dict]:
+    """POST /api/tts-engines/activate -- delegates to LS-20 backend activation
+    for GPU TTS engines so hardware gating (HTTP 422 + details) is identical."""
     try:
-        result = tts_installer.install(state.settings.tts_deps_dir, engine)
-    except tts_installer.TTSInstallError as exc:
-        # Same 502-for-everything tradeoff as _handle_diarization_engine_install.
-        return 502, {"error": str(exc)}
-    return 200, {
-        "engine": result.engine,
-        "path": result.path,
-        "already_installed": result.already_installed,
-        "replaced_stale": result.replaced_stale,
+        payload = json.loads(body or b"{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return 400, {"error": "invalid JSON body"}
+    engine = payload.get("engine")
+    if not engine:
+        return 400, {"error": "expected a JSON object: {'engine': ...}"}
+    if engine in tts_installer.REQUIREMENTS_FILES:
+        return 200, {"activated": {"engine": engine, "flavor": "default", "version": "installed"}}
+    if engine not in tts_models.GPU_SIDECAR_ENGINES:
+        return 400, {"error": f"unknown TTS engine {engine!r}"}
+    forwarded = {
+        "engine": engine,
+        "flavor": payload.get("flavor") or "cuda",
+        "version": payload.get("version"),
     }
+    return _handle_backend_activate(state, json.dumps(forwarded).encode("utf-8"))
+
+
+def _tts_voices_doc(state: ServerState) -> dict[str, Any]:
+    voices = [v.to_dict() for v in tts_voices.list_voices(state.settings)]
+    writable_dir: str | None = None
+    try:
+        _, wpath = tts_voices.writable_voices_dir(state.settings)
+        writable_dir = str(wpath)
+    except tts_voices.VoiceClipError:
+        writable_dir = None
+    return {"voices": voices, "writable_dir": writable_dir}
+
+
+def _handle_tts_voice_upload(state: ServerState, content_type: str, body: bytes) -> tuple[int, dict]:
+    try:
+        fields = multipart.parse_multipart_form(content_type, body)
+    except multipart.MultipartError as exc:
+        return 400, {"error": str(exc)}
+    voice_id = fields.get("voice_id", b"").decode("utf-8", errors="replace").strip()
+    wav_bytes = fields.get("file", b"")
+    transcript = fields.get("transcript", b"").decode("utf-8", errors="replace").strip() or None
+    language = fields.get("language", b"").decode("utf-8", errors="replace").strip() or None
+    description = fields.get("description", b"").decode("utf-8", errors="replace").strip() or None
+    if not voice_id:
+        return 400, {"error": "missing required multipart field 'voice_id'"}
+    if not wav_bytes:
+        return 400, {"error": "missing required multipart field 'file' (WAV audio)"}
+    try:
+        saved = tts_voices.save_voice_clip(
+            state.settings,
+            voice_id=voice_id,
+            wav_bytes=wav_bytes,
+            transcript=transcript,
+            language=language,
+            description=description,
+        )
+    except tts_voices.VoiceClipError as exc:
+        return 400, {"error": str(exc)}
+    return 200, {"voice": saved.to_dict()}
+
+
+def _handle_tts_voice_delete(state: ServerState, voice_id: str) -> tuple[int, dict]:
+    try:
+        tts_voices.delete_voice_clip(state.settings, voice_id)
+    except tts_voices.VoiceClipError as exc:
+        return 400, {"error": str(exc)}
+    except FileNotFoundError as exc:
+        return 404, {"error": str(exc)}
+    except PermissionError as exc:
+        return 403, {"error": str(exc)}
+    return 200, {"deleted": voice_id}
 
 
 def _build_warmed_workers_snapshot(state: ServerState) -> list[dict[str, Any]]:
@@ -3313,6 +3747,7 @@ def _build_warmed_workers_snapshot(state: ServerState) -> list[dict[str, Any]]:
                 "device": "GPU" if str(tw.get("device", "")).lower() in ("cuda", "gpu") else "CPU",
                 "busy": tw.get("busy", False),
             })
+    warmed.extend(tts_sidecar.get_manager().warmed_snapshot())
     nemo = nemotron.get_service().snapshot(state.settings)
     if nemo.get("pid") is not None:
         nemo_dev = "CPU" if str(nemo.get("device", "")).lower() == "cpu" else "GPU"
@@ -3371,6 +3806,8 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                 self._write_json(200, _diarization_engines_doc(state))
             elif self.path == "/api/tts-engines":
                 self._write_json(200, _tts_engines_doc(state))
+            elif self.path == "/api/tts-voices":
+                self._write_json(200, _tts_voices_doc(state))
             elif self.path == "/api/health":
                 status = state.health_status()
                 http_status = 200 if status == "ok" else 503
@@ -3469,8 +3906,8 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                             "rejected_capacity_total": xscribe.rejected_capacity_total,
                             "active_requests": xscribe.snapshot_active(),
                         },
-                        # Text-to-Speech (POST /v1/audio/speech)
-                        # -- see live_stt/tts_sessions.py.
+                        # Text-to-Speech (POST /v1/audio/speech + /v1/audio/speech/dialogue)
+                        # -- see live_stt/tts_sessions.py & live_stt/tts_sidecar.py.
                         "tts": {
                             "active": state.tts_sessions.active,
                             "completed_total": state.tts_sessions.completed_total,
@@ -3483,6 +3920,10 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                                 if getattr(state, "tts_worker_manager", None) is not None
                                 else None
                             ),
+                            "sidecars": tts_sidecar.get_manager().snapshot(),
+                            "queue_depth": tts_sidecar.get_manager().aggregate_queue_depth(),
+                            "preemptions_total": tts_sidecar.get_manager().aggregate_preemptions_total(),
+                            "recent_requests": state.tts_sessions.snapshot_recent(),
                         },
                         # LS-19 / LS-20: Nemotron-3.5-Transcribe sidecar + job
                         # queue (live_stt/nemotron.py): state/profile/device/threads,
@@ -3552,21 +3993,7 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                     }
                     for spec in diarization_models.DIARIZATION_MODELS.values()
                 ]
-                tts_data = [
-                    {
-                        "id": spec.key,
-                        "object": "model",
-                        "type": "tts",
-                        "default": spec.key == state.settings.tts_model,
-                        "engine": spec.engine,
-                        "sample_rate": spec.sample_rate,
-                        "default_voice": spec.default_voice,
-                        "supported_voices": list(spec.supported_voices),
-                        "supports_streaming": spec.supports_streaming,
-                        "measured_peak_vram_mb": spec.measured_peak_vram_mb,
-                    }
-                    for spec in tts_models.TTS_MODELS.values()
-                ]
+                _, tts_data = _tts_model_discovery(state)
                 self._write_json(200, {"object": "list", "data": asr_data + diarization_data + tts_data})
             elif self.path == "/metrics":
                 self._write(200, generate_latest(), "text/plain; version=0.0.4; charset=utf-8")
@@ -3642,7 +4069,20 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                     except Exception:
                         pass
                 else:
-                    self._write(status, response_data, resp_content_type)
+                    self._write(status, response_data, resp_content_type, headers)
+            elif self.path == tts_http.DIALOGUE_PATH:
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                body = self.rfile.read(length) if length else b""
+                content_type = self.headers.get("Content-Type", "")
+                status, response_data, resp_content_type, headers = tts_http.handle_dialogue_request(
+                    content_type=content_type,
+                    body=body,
+                    settings=state.settings,
+                    tracker=state.tts_sessions,
+                    draining=state.draining,
+                    recent=state.recent_requests,
+                )
+                self._write(status, response_data, resp_content_type, headers)
             elif self.path == "/api/backends/install":
                 length = int(self.headers.get("Content-Length", 0) or 0)
                 body = self.rfile.read(length) if length else b""
@@ -3662,6 +4102,28 @@ def _make_handler(state: ServerState) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length", 0) or 0)
                 body = self.rfile.read(length) if length else b""
                 status, doc = _handle_tts_engine_install(state, body)
+                self._write_json(status, doc)
+            elif self.path == "/api/tts-engines/activate":
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                body = self.rfile.read(length) if length else b""
+                status, doc = _handle_tts_engine_activate(state, body)
+                self._write_json(status, doc)
+            elif self.path == "/api/tts-voices":
+                length = int(self.headers.get("Content-Length", 0) or 0)
+                body = self.rfile.read(length) if length else b""
+                content_type = self.headers.get("Content-Type", "")
+                status, doc = _handle_tts_voice_upload(state, content_type, body)
+                self._write_json(status, doc)
+            else:
+                self._write_json(404, {"error": "not found"})
+
+        def do_DELETE(self) -> None:  # noqa: N802 -- BaseHTTPRequestHandler's naming
+            prefix = "/api/tts-voices/"
+            if self.path.startswith(prefix):
+                from urllib.parse import unquote
+
+                voice_id = unquote(self.path[len(prefix) :])
+                status, doc = _handle_tts_voice_delete(state, voice_id)
                 self._write_json(status, doc)
             else:
                 self._write_json(404, {"error": "not found"})

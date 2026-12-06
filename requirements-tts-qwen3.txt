@@ -1,0 +1,15 @@
+# Qwen3-TTS 1.7B expressive GPU TTS engine (LS-21: live_stt/tts_plugins/qwen3_tts.py,
+# model key "qwen3-tts-1.7b", backend "qwen3_tts:cuda").
+# Installed at RUNTIME into an isolated per-engine venv via
+# POST /api/backends/install {"engine": "qwen3_tts", "flavor": "cuda"} (or
+# POST /api/tts-engines/install {"engine": "qwen3_tts"}).
+#
+# Uses PyTorch native SDPA by default (avoids compiling flash-attn without nvcc
+# inside python:3.12-slim containers); uses flash_attention_2 automatically if
+# installed in the engine venv.
+torch>=2.5.0
+qwen-tts>=0.0.5
+accelerate>=1.0.0
+soundfile>=0.12.1
+huggingface_hub>=0.26.0
+numpy>=1.26.0

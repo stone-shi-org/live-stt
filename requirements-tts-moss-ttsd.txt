@@ -1,0 +1,18 @@
+# MOSS-TTSD v1.0 (8B) exclusive-VRAM multi-speaker dialogue GPU TTS engine
+# (LS-21: live_stt/tts_plugins/moss_ttsd.py, model key "moss-ttsd-8b",
+# backend "moss_ttsd:cuda").
+# Installed at RUNTIME into an isolated per-engine venv via
+# POST /api/backends/install {"engine": "moss_ttsd", "flavor": "cuda"} (or
+# POST /api/tts-engines/install {"engine": "moss_ttsd"}).
+#
+# Includes bitsandbytes for optional 8-bit/4-bit quantization on 24 GB RTX 3090
+# alongside BF16 (controlled by Settings.tts_moss_quantization).
+torch>=2.5.0
+torchaudio>=2.5.0
+transformers>=4.51.0
+accelerate>=1.0.0
+bitsandbytes>=0.45.0
+soundfile>=0.12.1
+librosa>=0.10.2
+huggingface_hub>=0.26.0
+numpy>=1.26.0

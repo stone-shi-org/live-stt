@@ -418,3 +418,126 @@ def test_get_active_lib_dir_returns_the_active_path(tmp_path: Path) -> None:
     assert installer.get_active_lib_dir(db_path, "parakeet") == "/some/path"
     # Same underlying row, reached via the alias.
     assert installer.get_active_lib_dir(db_path, "parakeet_tdt") == "/some/path"
+
+
+# --- LS-21: python_venv GPU TTS backend installer + LS-20 hardware gate ---
+
+
+def test_install_python_venv_creates_venv_and_writes_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    req_dir = tmp_path / "repo"
+    req_dir.mkdir()
+    (req_dir / "requirements-tts-orpheus.txt").write_text("transformers==4.49.0\nsnac==1.2.1\n")
+    monkeypatch.setattr(installer, "_repo_root", lambda: req_dir)
+
+    calls: list[list[str]] = []
+
+    class _Ok:
+        returncode = 0
+        stdout = "ok"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        # Simulate `python -m venv <venv_dir>` creating bin/python and bin/pip
+        if len(cmd) >= 4 and cmd[1:3] == ["-m", "venv"]:
+            venv_bin = Path(cmd[3]) / "bin"
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            (venv_bin / "python").write_text("#!/bin/sh\n")
+            (venv_bin / "pip").write_text("#!/bin/sh\n")
+        return _Ok()
+
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+    monkeypatch.setattr(installer, "pip_index_args", lambda: ["--extra-index-url", "https://example.invalid/cu126"])
+    monkeypatch.setattr(installer, "deps_marker", lambda engine: "cu126")
+
+    conn = db.connect(":memory:")
+    result = installer.install(conn, str(tmp_path / "backends"), "orpheus", "cuda")
+
+    assert result.engine == "orpheus"
+    assert result.flavor == "cuda"
+    assert (Path(result.path) / "venv" / "bin" / "python").is_file()
+    assert (Path(result.path) / ".installed").read_text(encoding="utf-8") == "cu126"
+    assert any("-m" in c and "venv" in c for c in calls)
+    assert any("install" in c and "-r" in c for c in calls)
+    assert any("--extra-index-url" in c for c in calls)
+
+
+def test_install_python_venv_cleans_up_on_pip_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    req_dir = tmp_path / "repo"
+    req_dir.mkdir()
+    (req_dir / "requirements-tts-dia.txt").write_text("torch\n")
+    monkeypatch.setattr(installer, "_repo_root", lambda: req_dir)
+
+    class _Result:
+        def __init__(self, rc: int, stderr: str = "") -> None:
+            self.returncode = rc
+            self.stdout = ""
+            self.stderr = stderr
+
+    def fake_run(cmd, **kwargs):
+        if len(cmd) >= 4 and cmd[1:3] == ["-m", "venv"]:
+            venv_bin = Path(cmd[3]) / "bin"
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            (venv_bin / "python").write_text("#!/bin/sh\n")
+            (venv_bin / "pip").write_text("#!/bin/sh\n")
+            return _Result(0)
+        return _Result(1, "ERROR: Could not find a version")
+
+    monkeypatch.setattr(installer.subprocess, "run", fake_run)
+    monkeypatch.setattr(installer, "pip_index_args", lambda: [])
+    monkeypatch.setattr(installer, "deps_marker", lambda engine: "cu126")
+
+    conn = db.connect(":memory:")
+    root = tmp_path / "backends"
+    with pytest.raises(installer.BackendInstallError, match="pip install failed"):
+        installer.install(conn, str(root), "dia", "cuda")
+    # Half-installed venv must be cleaned up on failure.
+    assert not list((root / "dia" / "cuda").glob("*")) if (root / "dia" / "cuda").exists() else True
+
+
+def test_check_activation_support_gpu_tts_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    from live_stt import gpu
+
+    # 1. No GPU -> all 6 GPU TTS engines refused with no_gpu + kokoro/piper suggestion
+    monkeypatch.setattr(gpu, "device_name", lambda: None)
+    monkeypatch.setattr(gpu, "total_vram_mb", lambda: None)
+    monkeypatch.setattr(gpu, "compute_cap", lambda: None)
+    for eng in ("orpheus", "qwen3_tts", "chatterbox", "dia", "moss_ttsd", "vibevoice"):
+        chk = installer.check_activation_support(eng, "cuda")
+        assert chk.activatable is False
+        assert chk.reason == "no_gpu"
+        assert "kokoro-82m-v1" in (chk.suggestion or "")
+
+    # 2. Quadro P1000 (homesrv: 4 GB, sm_61) -> all 6 refused with gpu_unsupported
+    monkeypatch.setattr(gpu, "device_name", lambda: "Quadro P1000")
+    monkeypatch.setattr(gpu, "total_vram_mb", lambda: 4096)
+    monkeypatch.setattr(gpu, "compute_cap", lambda: 6.1)
+    for eng in ("orpheus", "qwen3_tts", "chatterbox", "dia", "moss_ttsd", "vibevoice"):
+        chk = installer.check_activation_support(eng, "cuda")
+        assert chk.activatable is False
+        assert chk.reason == "gpu_unsupported"
+        assert "Quadro P1000" in (chk.unsupported_reason or "")
+        assert chk.details["compute_cap"] == 6.1
+        assert chk.details["total_vram_mb"] == 4096
+
+    # 3. RTX 3070 (8 GB, sm_86) -> allows 8 GB Tier1/Dia, refuses 10 GB Orpheus & 20-22 GB exclusive Tier2
+    monkeypatch.setattr(gpu, "device_name", lambda: "NVIDIA GeForce RTX 3070")
+    monkeypatch.setattr(gpu, "total_vram_mb", lambda: 8192)
+    monkeypatch.setattr(gpu, "compute_cap", lambda: 8.6)
+    for eng in ("qwen3_tts", "chatterbox", "dia"):
+        assert installer.check_activation_support(eng, "cuda").activatable is True
+    for eng in ("orpheus", "moss_ttsd", "vibevoice"):
+        chk = installer.check_activation_support(eng, "cuda")
+        assert chk.activatable is False
+        assert chk.reason == "gpu_unsupported"
+
+    # 4. RTX 3090 (homesrv3: 24 GB, sm_86) -> allows all 6
+    monkeypatch.setattr(gpu, "device_name", lambda: "NVIDIA GeForce RTX 3090")
+    monkeypatch.setattr(gpu, "total_vram_mb", lambda: 24576)
+    monkeypatch.setattr(gpu, "compute_cap", lambda: 8.6)
+    for eng in ("orpheus", "qwen3_tts", "chatterbox", "dia", "moss_ttsd", "vibevoice"):
+        assert installer.check_activation_support(eng, "cuda").activatable is True

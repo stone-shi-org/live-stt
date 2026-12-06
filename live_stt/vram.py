@@ -539,12 +539,15 @@ def reclaim_idle_workers(*, exclude_model_key: str | None = None) -> int:
     non-blocking check, so this never waits on an in-flight synthesis)."""
     # Imported lazily: both modules pull in heavier machinery, and vram is
     # imported by the request paths that those modules' callers also import.
-    from live_stt import tts, worker_pool
-
-    from live_stt import nemotron
+    from live_stt import nemotron, tts, tts_sidecar, worker_pool
 
     stopped = worker_pool.evict_idle_workers(0.0, exclude_model_key=exclude_model_key)
     if tts.get_tts_worker_manager().stop_if_idle():
+        stopped += 1
+    # LS-21: any idle GPU TTS sidecar (Tier 1 or exclusive Tier 2) may be
+    # evicted to free VRAM; busy ones are skipped here (only live gRPC ASR
+    # calls may preempt a running exclusive TTS job).
+    if tts_sidecar.get_manager().stop_if_idle():
         stopped += 1
     # LS-19: an idle Nemotron sidecar holds ~22 GB; any other GPU admission
     # may evict it. A busy one is never touched here -- only a live gRPC call

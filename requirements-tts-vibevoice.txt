@@ -1,0 +1,18 @@
+# Microsoft VibeVoice 7B exclusive-VRAM multi-speaker dialogue GPU TTS engine
+# (LS-21: live_stt/tts_plugins/vibevoice.py, model key "vibevoice-7b",
+# backend "vibevoice:cuda"; 1.5B intentionally omitted).
+# Installed at RUNTIME into an isolated per-engine venv via
+# POST /api/backends/install {"engine": "vibevoice", "flavor": "cuda"} (or
+# POST /api/tts-engines/install {"engine": "vibevoice"}).
+#
+# Includes diffusers + bitsandbytes for BF16/8-bit RTX 3090 execution
+# (controlled by Settings.tts_vibevoice_quantization).
+torch>=2.5.0
+torchaudio>=2.5.0
+transformers>=4.53.0
+diffusers>=0.32.0
+accelerate>=1.0.0
+bitsandbytes>=0.45.0
+soundfile>=0.12.1
+huggingface_hub>=0.26.0
+numpy>=1.26.0

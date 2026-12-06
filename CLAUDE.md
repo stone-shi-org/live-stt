@@ -1522,6 +1522,96 @@ calls; seam matching on real long meetings with ground truth (the 65-min check a
 concatenation of short meetings); 45 min on CUDA while anything else holds VRAM (will not fit); CUDA tiers other
 than 24 GB / IQ4_NL; v0.3.0 lacks `asr.salm.n_cpu_moe`/`batched`.
 
+## Expressive & Multi-Speaker GPU TTS (LS-21)
+
+Expands `live-stt`'s TTS subsystem beyond Kokoro-82M (`kokoro-82m-v1`) and Piper (`piper-en-us`)
+with **6 open-weights GPU TTS engines** targeting `homesrv3` (RTX 3090 24 GB VRAM, `sm_86`) plus a
+native multi-speaker dialogue endpoint (`POST /v1/audio/speech/dialogue`), while keeping Kokoro and
+Piper untouched on smaller hosts like `homesrv` (4 GB Quadro P1000, `sm_61`).
+
+- **Two tiers (`live_stt/tts_models.py`):**
+  - **Tier 1 — Expressive single-turn (`POST /v1/audio/speech`):** `orpheus-3b` (`orpheus`, Canopy
+    Labs Llama-3B + SNAC 24 kHz, paralinguistic tags `<laugh>`/`<chuckle>`/`<sigh>`/`<gasp>`),
+    `qwen3-tts-1.7b` (`qwen3_tts`, CustomVoice presets + natural-language `instructions` + Base 3 s
+    zero-shot cloning), `chatterbox` (`chatterbox`, Resemble AI MIT multilingual + ~10 s zero-shot
+    cloning). Keeps `/v1/audio/speech` OpenAI-compatible (adds optional `instructions` & `language`,
+    plus `X-Audio-Duration-Ms` header on non-streaming responses and progressive `read1()` 16-bit
+    aligned streaming).
+  - **Tier 2 — Native multi-speaker dialogue (`POST /v1/audio/speech/dialogue`):** `dia-1.6b`
+    (`dia`, 44.1 kHz, 2 speakers, `(laughs)`/`(sighs)`, non-exclusive VRAM), `moss-ttsd-8b`
+    (`moss_ttsd`, OpenMOSS v1.0 8B, up to 5 speakers, **exclusive VRAM + live-call preemption**),
+    `vibevoice-7b` (`vibevoice`, Microsoft VibeVoice 7B, up to 4 speakers, chapter-chunked,
+    **exclusive VRAM + live-call preemption**). **Microsoft VibeVoice 1.5B is intentionally skipped
+    and explicitly refused** in `VibeVoicePlugin.load()` due to BGM hallucination and drift quirks.
+- **Isolated per-engine venvs (`live_stt/backends/registry.py`, `installer.py`, `requirements-tts-*.txt`):**
+  All 6 GPU TTS engines are registered as `source="python_venv"`, `flavor="cuda"`, `category="tts"`,
+  `auto_upgrade=False` (opt-in — `upgrade_checker.py` reports `skipped_opt_in` until manually
+  installed so small hosts never auto-download multi-GB CUDA stacks; already-installed opt-in
+  backends still upgrade on version bumps). Pinned `requirements-tts-*.txt` files are copied into
+  the `runtime` Docker stage and installed into `/app/data/backends/<engine>/cuda/<version>/venv/`
+  using `live_stt/torch_index.py` CUDA wheel indexes.
+- **Shared sidecar server & lifecycle (`live_stt/tts_sidecar_server.py`, `live_stt/tts_sidecar.py`,
+  `live_stt/tts_plugins/`):** Each engine runs as an out-of-process loopback HTTP sidecar launched
+  via its activated `<path>/venv/bin/python` (loading the plugin by file path so host packages never
+  leak). Lazy load on first request, warm reuse across requests, configurable idle unload
+  (`tts_sidecar_idle_timeout_sec`, default 300 s), and `vram.reclaim_idle_workers()` eviction when
+  idle. Idle sidecars release their `vram.Admission` reservation on `busy -> ready` so they never
+  falsely block `vram.has_other_gpu_work()`.
+- **VRAM admission & live-call preemption:**
+  - Non-exclusive GPU engines (`orpheus-3b`, `qwen3-tts-1.7b`, `chatterbox`, `dia-1.6b`) use
+    `vram.admit()` and fail fast on over-budget bursts with HTTP `503` + `Retry-After` (never CUDA
+    OOM).
+  - Exclusive-VRAM engines (`moss-ttsd-8b`, `vibevoice-7b`) use `vram.admit_exclusive()` + FIFO
+    queue + `vram.has_other_gpu_work()`. Incoming live gRPC ASR calls in `live_stt/servicer.py` call
+    `tts_sidecar.preempt_and_admit()`: a busy/loading exclusive sidecar is killed via process-group
+    `SIGTERM` (`PREEMPT_TERM_GRACE_SEC = 0.5 s`) -> `SIGKILL` (`< 3 s` VRAM return), the live call
+    is admitted, and the interrupted dialogue job re-queues at the head of the queue (or returns
+    `503` + `Retry-After` if its deadline expires).
+- **LS-20 hardware-gated activation:** `installer.check_activation_support()` checks `min_compute_cap`
+  (`>= 8.0`) and `min_vram_mb` on `POST /api/backends/activate` and `POST /api/tts-engines/activate`.
+  Unsupported hosts (e.g. `homesrv`'s 4 GB Quadro P1000 `sm_61` or CPU-only hosts) get HTTP `422`
+  with `reason`, `details`, and a suggestion to use `kokoro-82m-v1` or `piper-en-us`.
+- **Reference voice clips & read-only `/models` resilience (`live_stt/tts_voices.py`):** Scans
+  `tts_voices_dir` -> `<models_dir>/tts-voices/` -> `<data_dir>/tts-voices/`, validating PCM WAV
+  (0.5–30 s, <= 10 MiB) and optional `.json`/`.txt` transcripts. CRUD via `GET/POST/DELETE
+  /api/tts-voices`, automatically surfaced in `GET /api/tts-engines` and `GET /v1/models` for
+  cloning-capable models. Both `tts_voices` and `tts_sidecar` (`HF_HOME`) fall back cleanly to
+  `/app/data/` when `/models` is mounted `:ro`. Helper scripts: `scripts/fetch_tts_model.sh` and
+  `scripts/init_tts_voices.sh`.
+- **Observability & privacy:** Unified discovery on `GET /api/tts-engines` and `GET /v1/models`
+  exposes `id`, `installed`, `active`, `activatable`, `unsupported_reason`, `mode`, `max_speakers`,
+  `voices[]`, `supports_instructions`, `supports_tags`, `vram_mb`, `exclusive_vram` (matching
+  IQB `IN-96`). `/api/stats["tts"]` exposes `sidecars`, `queue_depth`, `preemptions_total`, and a
+  20-entry usage-only `recent_requests` ring (no user text/prompts). `live_stt/recent_requests.py`
+  (`gpu-monitor` `/api/requests/recent` contract) is untouched. 9 new Prometheus metrics track
+  sidecar state, VRAM, queue depth, preemptions, requeues, lifecycle events, synthesis latency,
+  audio seconds, and RTF.
+
+**Provisional RTX 3090 VRAM budgets (not yet calibrated on live `homesrv3` hardware):**
+
+| model | engine | mode | max_speakers | exclusive_vram | min_vram_mb (LS-20) | provisional `measured_peak_vram_mb` |
+|---|---|---|---|---|---|---|
+| `orpheus-3b` | `orpheus` | `single` | 1 | `false` | 10,000 | 9,500 |
+| `qwen3-tts-1.7b` | `qwen3_tts` | `single` | 1 | `false` | 8,000 | 7,000 |
+| `chatterbox` | `chatterbox` | `single` | 1 | `false` | 8,000 | 6,500 |
+| `dia-1.6b` | `dia` | `dialogue` | 2 | `false` | 8,000 | 7,500 |
+| `moss-ttsd-8b` | `moss_ttsd` | `dialogue` | 5 | `true` | 22,000 | 22,000 |
+| `vibevoice-7b` | `vibevoice` | `dialogue` | 4 | `true` | 20,000 | 20,000 |
+
+**What IS verified (offline + Docker):** 639/639 unit & fake-sidecar tests in `./test.sh --docker`
+(`tests/fakes/fake_tts_sidecar.py` driving real subprocesses over loopback HTTP), including lazy
+load, warm PID reuse, streaming alignment, model switch, idle unload, `vram.reclaim_idle_workers()`,
+non-exclusive burst `503` + `Retry-After`, exclusive FIFO queueing, stubborn-`SIGTERM` live-call
+preemption (`< 3 s`) + head-of-queue requeue, crash recovery, LS-20 Quadro P1000 / 8 GB RTX 3070 /
+24 GB RTX 3090 activation gating, reference voice CRUD + `:ro` `/models` fallback, privacy checks,
+and `Dockerfile` `runtime` image build.
+
+**What is NOT yet verified on live hardware:** Real `homesrv3` (RTX 3090) `pip install` of the 6
+`requirements-tts-*.txt` venvs, real Hugging Face model weight downloads, real `nvidia-smi` peak
+VRAM & RTF calibration for each engine (run `pytest -m gpu tests/test_tts_gpu_integration.py` on
+`homesrv3` after deploying and update `measured_peak_vram_mb` in `live_stt/tts_models.py`), and
+live `homesrv` Quadro P1000 container verification.
+
 ## parakeet.cpp: verified API facts and build gotchas found while building this
 
 The submodule is pinned at a specific SHA (`.gitmodules` / `git -C worker/third_party/parakeet.cpp

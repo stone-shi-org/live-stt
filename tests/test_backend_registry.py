@@ -97,3 +97,30 @@ def test_nemo_speech_cpu_backend_entry() -> None:
     assert spec.sha256 == "255f12b722ab15b2a38a51cf125d56e3fa97058b528f7e895b39d6a473deb06e"
     assert spec.lib_filename == "bin/nemo-speech"
     assert spec.wired is True
+
+
+def test_gpu_tts_backends_are_registered_as_opt_in_python_venvs() -> None:
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parent.parent
+    expected = {
+        "orpheus": (10000, 8.0, "requirements-tts-orpheus.txt"),
+        "qwen3_tts": (8000, 8.0, "requirements-tts-qwen3.txt"),
+        "chatterbox": (8000, 8.0, "requirements-tts-chatterbox.txt"),
+        "dia": (8000, 8.0, "requirements-tts-dia.txt"),
+        "moss_ttsd": (22000, 8.0, "requirements-tts-moss-ttsd.txt"),
+        "vibevoice": (20000, 8.0, "requirements-tts-vibevoice.txt"),
+    }
+    for engine, (min_vram, min_cc, req_file) in expected.items():
+        spec = resolve(engine, "cuda")
+        assert spec.source == "python_venv"
+        assert spec.category == "tts"
+        assert spec.auto_upgrade is False
+        assert spec.wired is True
+        assert spec.min_vram_mb == min_vram
+        assert spec.min_compute_cap == min_cc
+        assert spec.lib_filename == "venv/bin/python"
+        assert spec.requirements_file == req_file
+        if (repo_root / "requirements-tts-kokoro.txt").is_file():
+            assert (repo_root / req_file).is_file(), f"missing {req_file}"
+        assert available_flavors(engine) == ["cuda"]

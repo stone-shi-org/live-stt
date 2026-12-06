@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator
 
 import grpc
 
-from live_stt import __about__, gpu, metrics, models, nemotron, redaction, vram
+from live_stt import __about__, gpu, metrics, models, nemotron, redaction, tts_sidecar, vram
 from live_stt.recent_requests import RecentRequests, get_recent_requests
 from live_stt.logging_config import get_logger
 from live_stt.pb.livestt.v1 import asr_pb2, asr_pb2_grpc
@@ -254,6 +254,28 @@ class StreamingASRServicer(asr_pb2_grpc.StreamingASRServicer):
                             call_ref_hash, "admitted" if retried.ok else "still short",
                         )
                         admission = retried
+                if not admission.ok:
+                    # LS-21: live gRPC calls also take priority over running
+                    # exclusive-VRAM GPU TTS dialogue jobs (moss-ttsd-8b /
+                    # vibevoice-7b), using the same preempt + re-queue contract.
+                    def _readmit_tts() -> vram.Admission:
+                        return vram.admit(
+                            self._settings,
+                            model_key=spec.key,
+                            model_mb=spec.vram_mb,
+                            fallback_mb=self._settings.vram_per_worker_mb,
+                            already_warm=already_warm,
+                        )
+
+                    retried_tts = await asyncio.to_thread(
+                        tts_sidecar.preempt_and_admit, self._settings, _readmit_tts
+                    )
+                    if retried_tts is not None:
+                        logger.info(
+                            "stream=%s preempted an exclusive TTS job for VRAM: %s",
+                            call_ref_hash, "admitted" if retried_tts.ok else "still short",
+                        )
+                        admission = retried_tts
                 if admission.free_mb is not None:
                     metrics.gpu_free_vram_mb.set(admission.free_mb)
                 if not admission.ok:

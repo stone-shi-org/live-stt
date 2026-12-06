@@ -86,3 +86,37 @@ def test_snapshot_active() -> None:
     snap2 = t.snapshot_active()
     assert len(snap2) == 1
     assert snap2[0]["id"] == rid2
+    assert snap2[0]["mode"] == "single"
+
+
+def test_recent_requests_ring_is_bounded_and_privacy_safe() -> None:
+    t = TTSSessionTracker()
+    for i in range(30):
+        t.record_recent(
+            model="moss-ttsd-8b" if i % 2 == 0 else "orpheus-3b",
+            mode="dialogue" if i % 2 == 0 else "single",
+            duration_s=1.25 + i * 0.01,
+            audio_seconds=4.5,
+            input_chars=120,
+            speaker_count=2 if i % 2 == 0 else 1,
+            device="cuda",
+            outcome="ok",
+        )
+    recent = t.snapshot_recent()
+    assert len(recent) == 20
+    # Most recent first, zero text/voice/caller/PII fields
+    assert set(recent[0]) == {
+        "model",
+        "mode",
+        "outcome",
+        "duration_s",
+        "audio_seconds",
+        "rtf",
+        "input_chars",
+        "speaker_count",
+        "device",
+        "finished_at",
+    }
+    assert recent[0]["model"] == "orpheus-3b"
+    assert recent[1]["model"] == "moss-ttsd-8b"
+    assert recent[0]["rtf"] is not None

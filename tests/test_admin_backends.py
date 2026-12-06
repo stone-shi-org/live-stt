@@ -343,3 +343,56 @@ async def test_activate_nemo_speech_cpu_checks_avx2_and_warns_on_low_ram(
         assert active is not None and active.flavor == "cpu"
     finally:
         server.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_activate_gpu_tts_backends_gated_on_p1000_and_allowed_on_3090(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    store = SettingsStore(":memory:")
+    settings = Settings(_env_file=None, db_path=str(tmp_path / "live_stt.db"))
+    store.migrate_if_empty(settings)
+    for eng in ("orpheus", "qwen3_tts", "moss_ttsd", "vibevoice"):
+        _seed_installed(store._conn, tmp_path, eng, "cuda", version="v1-cu126", active=0)
+
+    server = serve_admin_http("127.0.0.1", 0, _state(settings=settings, settings_store=store))
+    try:
+        port = server.server_address[1]
+
+        # homesrv: 4 GB Quadro P1000 sm_61 -> 422 gpu_unsupported
+        monkeypatch.setattr(gpu, "device_name", lambda: "Quadro P1000")
+        monkeypatch.setattr(gpu, "total_vram_mb", lambda: 4096)
+        monkeypatch.setattr(gpu, "compute_cap", lambda: 6.1)
+        for eng in ("orpheus", "qwen3_tts", "moss_ttsd", "vibevoice"):
+            status, doc = _post(
+                f"http://127.0.0.1:{port}/api/backends/activate",
+                {"engine": eng, "flavor": "cuda", "version": "v1-cu126"},
+            )
+            assert status == 422, (eng, doc)
+            assert doc["reason"] == "gpu_unsupported"
+            assert "Quadro P1000" in doc["error"]
+            assert "kokoro-82m-v1" in (doc["suggestion"] or "")
+            assert installer.get_active(store._conn, eng) is None
+
+        # GET /api/backends surfaces category + activatable=False on P1000
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/backends", timeout=5) as resp:
+            bdoc = json.loads(resp.read().decode())
+        by_key = {(r["engine"], r["flavor"]): r for r in bdoc["registered"]}
+        assert by_key[("moss_ttsd", "cuda")]["category"] == "tts"
+        assert by_key[("moss_ttsd", "cuda")]["activatable"] is False
+        assert "Quadro P1000" in (by_key[("moss_ttsd", "cuda")]["unsupported_reason"] or "")
+
+        # homesrv3: 24 GB RTX 3090 sm_86 -> 200 OK
+        monkeypatch.setattr(gpu, "device_name", lambda: "NVIDIA GeForce RTX 3090")
+        monkeypatch.setattr(gpu, "total_vram_mb", lambda: 24576)
+        monkeypatch.setattr(gpu, "compute_cap", lambda: 8.6)
+        for eng in ("orpheus", "qwen3_tts", "moss_ttsd", "vibevoice"):
+            status, doc = _post(
+                f"http://127.0.0.1:{port}/api/backends/activate",
+                {"engine": eng, "flavor": "cuda", "version": "v1-cu126"},
+            )
+            assert status == 200, (eng, doc)
+            assert doc["activated"]["engine"] == eng
+            assert installer.get_active(store._conn, eng) is not None
+    finally:
+        server.shutdown()

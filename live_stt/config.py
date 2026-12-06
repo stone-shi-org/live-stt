@@ -412,6 +412,33 @@ class Settings(BaseSettings):
     # volume as db_path/backends_dir/diarization_deps_dir, so an installed
     # engine survives `docker recreate`.
     tts_deps_dir: str = "/app/data/tts-deps"
+    # --- LS-21: Expressive & Multi-Speaker GPU TTS Sidecars ---
+    # Optional override for pre-downloaded GPU TTS model weights (defaults to
+    # <models_dir>/tts when present, falling back to HF_HOME).
+    tts_models_dir: str | None = None
+    # Optional override for reference voice clips (defaults to scanning
+    # <models_dir>/tts-voices then <data_dir>/tts-voices).
+    tts_voices_dir: str | None = None
+    # Idle unload timeout (seconds) for GPU TTS sidecars. SIGTERM frees 100% of
+    # VRAM within seconds; 0 unloads immediately once the queue is empty.
+    tts_sidecar_idle_timeout_sec: float = 300.0
+    # Max seconds to wait for a GPU TTS sidecar to report GET /ready.
+    tts_sidecar_ready_timeout_sec: float = 300.0
+    # Total budget (queued + re-queued + running) for exclusive-VRAM dialogue
+    # jobs (moss-ttsd-8b, vibevoice-7b) before returning 503 + Retry-After.
+    tts_exclusive_job_timeout_sec: float = 1200.0
+    # Margin (MiB) added on top of measured peak VRAM for vram.admit_exclusive.
+    tts_exclusive_vram_margin_mb: int = 256
+    # Wait budget (seconds) after SIGTERM for preempted exclusive TTS VRAM to
+    # reappear in nvidia-smi before re-checking the incoming live ASR call.
+    tts_preempt_wait_sec: float = 5.0
+    # Maximum aggregate character count accepted by POST /v1/audio/speech/dialogue.
+    tts_dialogue_max_chars: int = 20000
+    # Precision / quantization options for 24 GB exclusive-VRAM Tier 2 engines.
+    tts_moss_quantization: str = "bf16"  # "bf16" | "8bit" | "4bit"
+    tts_vibevoice_quantization: str = "bf16"  # "bf16" | "8bit"
+    # Optional HF repo/path override for VibeVoice-7B mirror (1.5B refused).
+    tts_vibevoice_repo: str | None = None
 
     @model_validator(mode="after")
     def _check_grace_period(self) -> "Settings":
@@ -419,6 +446,22 @@ class Settings(BaseSettings):
             raise ValueError("finalize_timeout_sec must not exceed drain_timeout_sec")
         if self.tts_idle_timeout_sec < 0:
             raise ValueError("tts_idle_timeout_sec must be non-negative")
+        if self.tts_sidecar_idle_timeout_sec < 0:
+            raise ValueError("tts_sidecar_idle_timeout_sec must be non-negative")
+        if self.tts_sidecar_ready_timeout_sec <= 0:
+            raise ValueError("tts_sidecar_ready_timeout_sec must be positive")
+        if self.tts_exclusive_job_timeout_sec <= 0:
+            raise ValueError("tts_exclusive_job_timeout_sec must be positive")
+        if self.tts_exclusive_vram_margin_mb < 0:
+            raise ValueError("tts_exclusive_vram_margin_mb must be non-negative")
+        if self.tts_preempt_wait_sec <= 0:
+            raise ValueError("tts_preempt_wait_sec must be positive")
+        if self.tts_dialogue_max_chars <= 0:
+            raise ValueError("tts_dialogue_max_chars must be positive")
+        if self.tts_moss_quantization not in ("bf16", "8bit", "4bit"):
+            raise ValueError("tts_moss_quantization must be one of 'bf16', '8bit', '4bit'")
+        if self.tts_vibevoice_quantization not in ("bf16", "8bit"):
+            raise ValueError("tts_vibevoice_quantization must be one of 'bf16', '8bit'")
         if self.nemotron_idle_timeout_sec < 0:
             raise ValueError("nemotron_idle_timeout_sec must be non-negative")
         if not 0 < self.nemotron_short_max_sec <= self.nemotron_long_max_sec:

@@ -44,6 +44,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tarfile
 import threading
 import urllib.request
@@ -54,6 +55,15 @@ from typing import Any
 
 from live_stt import db, gpu, nemotron
 from live_stt.backends.registry import BackendSpec, available_flavors, canonical_engine, resolve
+from live_stt.torch_index import deps_marker, pip_index_args
+
+# Patience budget for python_venv pip installs (matches tts_installer.py).
+_VENV_INSTALL_TIMEOUT_SEC = 1800.0
+
+
+def _repo_root() -> Path:
+    """Repo root where pinned requirements-tts-*.txt files live (monkeypatched in unit tests)."""
+    return Path(__file__).resolve().parent.parent.parent
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS installed_backends (
@@ -107,22 +117,28 @@ class ActivationCheck:
 def check_activation_support(engine: str, flavor: str, settings: Any = None) -> ActivationCheck:
     """Validate whether ``(engine, flavor)`` can run on this host before
     marking it active (LS-20). Used by both ``GET /api/backends`` (for UI
-    preview badges/tooltips) and ``POST /api/backends/activate``."""
+    preview badges/tooltips), ``GET /api/tts-engines``, and
+    ``POST /api/backends/activate``."""
     engine = canonical_engine(engine)
-    resolve(engine, flavor)
+    spec = resolve(engine, flavor)
 
     if flavor == "cuda":
         total_mb = gpu.total_vram_mb()
         cc = gpu.compute_cap()
         if total_mb is None or cc is None:
             has_cpu = "cpu" in available_flavors(engine)
-            suggestion = f"Activate {engine}:cpu instead" if has_cpu else None
+            if has_cpu:
+                suggestion = f"Activate {engine}:cpu instead"
+            elif spec.category == "tts":
+                suggestion = "Use kokoro-82m-v1 or piper-en-us on this host."
+            else:
+                suggestion = None
             msg = (
                 f"{engine}:cuda cannot run on this host: no usable NVIDIA GPU detected "
                 "(nvidia-smi reported no total VRAM / compute capability)."
             )
             if suggestion:
-                msg = f"{msg} {suggestion}."
+                msg = f"{msg} {suggestion}" + ("" if suggestion.endswith(".") else ".")
             return ActivationCheck(
                 activatable=False,
                 reason="no_gpu",
@@ -133,6 +149,8 @@ def check_activation_support(engine: str, flavor: str, settings: Any = None) -> 
                     "gpu_name": None,
                     "compute_cap": cc,
                     "total_vram_mb": total_mb,
+                    **({"min_compute_cap": spec.min_compute_cap} if spec.min_compute_cap > 0 else {}),
+                    **({"min_vram_mb": spec.min_vram_mb} if spec.min_vram_mb > 0 else {}),
                 },
                 suggestion=suggestion,
                 suggested_engine=engine if has_cpu else None,
@@ -169,6 +187,47 @@ def check_activation_support(engine: str, flavor: str, settings: Any = None) -> 
                     suggested_engine="nemo_speech",
                     suggested_flavor="cpu",
                 )
+
+        if (spec.min_compute_cap > 0 and cc < spec.min_compute_cap) or (
+            spec.min_vram_mb > 0 and total_mb < spec.min_vram_mb
+        ):
+            card = gpu.device_name() or "GPU 0"
+            has_cpu = "cpu" in available_flavors(engine)
+            if has_cpu:
+                suggestion = f"Activate {engine}:cpu instead"
+            elif spec.category == "tts":
+                suggestion = "Use kokoro-82m-v1 or piper-en-us on this host."
+            else:
+                suggestion = None
+            reqs: list[str] = []
+            if spec.min_compute_cap > 0:
+                reqs.append(f"compute capability >= {spec.min_compute_cap:.1f}")
+            if spec.min_vram_mb > 0:
+                reqs.append(f">= {spec.min_vram_mb} MiB VRAM")
+            req_str = " and ".join(reqs)
+            msg = (
+                f"{engine}:cuda cannot run on this host: {card} has compute capability "
+                f"{cc:.1f} and {total_mb} MiB VRAM; {engine} requires {req_str}."
+            )
+            if suggestion:
+                msg = f"{msg} {suggestion}" + ("" if suggestion.endswith(".") else ".")
+            return ActivationCheck(
+                activatable=False,
+                reason="gpu_unsupported",
+                unsupported_reason=msg,
+                details={
+                    "engine": engine,
+                    "flavor": flavor,
+                    "gpu_name": card,
+                    "compute_cap": cc,
+                    "total_vram_mb": total_mb,
+                    "min_compute_cap": spec.min_compute_cap,
+                    "min_vram_mb": spec.min_vram_mb,
+                },
+                suggestion=suggestion,
+                suggested_engine=engine if has_cpu else None,
+                suggested_flavor="cpu" if has_cpu else None,
+            )
 
         return ActivationCheck(
             activatable=True,
@@ -345,6 +404,73 @@ def _install_oci_image(spec: BackendSpec, version_dir: Path) -> None:
         link_path.symlink_to(target_name)
 
 
+def _install_python_venv(spec: BackendSpec, version_dir: Path) -> str:
+    """Create an isolated Python virtualenv under ``version_dir/venv`` and
+    install the backend's pinned requirements file (LS-21). Returns a sha256
+    digest of the requirements file for the ``installed_backends`` audit row."""
+    if not spec.requirements_file:
+        raise BackendInstallError(f"python_venv backend {spec.engine}:{spec.flavor} has no requirements_file")
+    req_path = _repo_root() / spec.requirements_file
+    if not req_path.is_file():
+        raise BackendInstallError(
+            f"requirements file not found in this image: {req_path} -- "
+            "was it dropped from the Dockerfile's runtime stage?"
+        )
+    req_sha = hashlib.sha256(req_path.read_bytes()).hexdigest()
+    venv_dir = version_dir / "venv"
+    try:
+        mk_venv = subprocess.run(
+            [sys.executable, "-m", "venv", str(venv_dir)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BackendInstallError(f"failed to create venv for {spec.engine}: {exc}") from exc
+    if mk_venv.returncode != 0:
+        raise BackendInstallError(
+            f"venv creation failed for {spec.engine} (exit {mk_venv.returncode}): "
+            f"{mk_venv.stderr.strip() or mk_venv.stdout.strip()}"
+        )
+
+    venv_python = venv_dir / "bin" / "python"
+    if not venv_python.exists():
+        venv_python = venv_dir / "Scripts" / "python.exe"
+
+    pip_cmd = [
+        str(venv_python),
+        "-m",
+        "pip",
+        "install",
+        "--no-cache-dir",
+        "-r",
+        str(req_path),
+        *pip_index_args(),
+    ]
+    try:
+        pip_res = subprocess.run(
+            pip_cmd,
+            capture_output=True,
+            text=True,
+            timeout=_VENV_INSTALL_TIMEOUT_SEC,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise BackendInstallError(
+            f"pip install timed out after {_VENV_INSTALL_TIMEOUT_SEC:.0f}s installing {spec.engine}:{spec.flavor}"
+        ) from exc
+    except OSError as exc:
+        raise BackendInstallError(f"failed to run pip for {spec.engine}:{spec.flavor}: {exc}") from exc
+
+    if pip_res.returncode != 0:
+        raise BackendInstallError(
+            f"pip install failed for {spec.engine}:{spec.flavor} (exit {pip_res.returncode}): "
+            f"{pip_res.stderr[-4000:] or pip_res.stdout[-4000:]}"
+        )
+    return req_sha
+
+
 def _fetch_headers(spec: BackendSpec, version_dir: Path) -> None:
     for filename, url in spec.header_urls.items():
         dest = version_dir / filename
@@ -404,12 +530,15 @@ def install(conn: sqlite3.Connection, install_root: str, engine: str, flavor: st
     version_dir.mkdir(parents=True, exist_ok=True)
 
     marker = version_dir / ".installed"
+    venv_req_sha = ""
     if not marker.exists():
         try:
             if spec.source == "github_release":
                 _install_github_release(spec, version_dir)
             elif spec.source == "oci_image":
                 _install_oci_image(spec, version_dir)
+            elif spec.source == "python_venv":
+                venv_req_sha = _install_python_venv(spec, version_dir)
             else:
                 raise BackendInstallError(f"unknown BackendSpec.source {spec.source!r}")
 
@@ -431,10 +560,11 @@ def install(conn: sqlite3.Connection, install_root: str, engine: str, flavor: st
             # -- a partial install is exactly as unsafe as a corrupt one.
             shutil.rmtree(version_dir, ignore_errors=True)
             raise
-        marker.write_text("ok")
+        marker_text = deps_marker(engine) if spec.source == "python_venv" else "ok"
+        marker.write_text(marker_text, encoding="utf-8")
 
     now = datetime.now(timezone.utc).isoformat()
-    sha_summary = spec.sha256 or spec.image_digest
+    sha_summary = spec.sha256 or spec.image_digest or venv_req_sha or spec.pinned_version
     with _lock:
         conn.execute(
             "INSERT OR IGNORE INTO installed_backends "
@@ -474,6 +604,18 @@ def activate(conn: sqlite3.Connection, engine: str, flavor: str, version: str) -
         conn.commit()
     if engine == "nemo_speech":
         nemotron.get_service().on_flavor_activated(flavor)
+    else:
+        try:
+            spec = resolve(engine, flavor)
+        except KeyError:
+            spec = None
+        if spec is not None and spec.category == "tts":
+            try:
+                from live_stt import tts_sidecar
+
+                tts_sidecar.get_manager().on_backend_activated(engine, flavor)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def get_active(conn: sqlite3.Connection, engine: str) -> InstalledBackend | None:
