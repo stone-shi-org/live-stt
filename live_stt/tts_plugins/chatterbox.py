@@ -38,6 +38,21 @@ class ChatterboxPlugin(TTSSidecarPlugin):
         self._device = device if device == "cuda" and torch.cuda.is_available() else "cpu"
         local_src, is_local = resolve_local_model_source(models_dir, model_key, hf_repo_id)
 
+        # resemble-perth imports `pkg_resources` inside `perth.perth_net`, which
+        # was removed in setuptools>=82 and silently sets
+        # `perth.PerthImplicitWatermarker = None`, causing Chatterbox's __init__
+        # to crash with `TypeError: 'NoneType' object is not callable`. Fall
+        # back to DummyWatermarker when that occurs so existing venvs still work.
+        try:
+            import perth  # type: ignore[import-not-found]
+
+            if getattr(perth, "PerthImplicitWatermarker", None) is None and hasattr(
+                perth, "DummyWatermarker"
+            ):
+                perth.PerthImplicitWatermarker = perth.DummyWatermarker
+        except ImportError:
+            pass
+
         try:
             from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 

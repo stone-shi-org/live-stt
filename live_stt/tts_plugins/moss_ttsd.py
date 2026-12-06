@@ -46,6 +46,20 @@ def format_moss_script(
     return body
 
 
+def _load_wav_mono_tensor(path: str, target_sr: int) -> Any:
+    import soundfile as sf
+    import torch
+    import torchaudio
+
+    audio, sr = sf.read(path, dtype="float32", always_2d=True)
+    wav = torch.from_numpy(audio).transpose(0, 1).contiguous()
+    if wav.shape[0] > 1:
+        wav = wav.mean(dim=0, keepdim=True)
+    if int(sr) != target_sr:
+        wav = torchaudio.functional.resample(wav, orig_freq=int(sr), new_freq=target_sr)
+    return wav
+
+
 class MossTTSDPlugin(TTSSidecarPlugin):
     engine = "moss_ttsd"
     sample_rate = 24000
@@ -69,18 +83,40 @@ class MossTTSDPlugin(TTSSidecarPlugin):
         from transformers import AutoModel, AutoProcessor
 
         self._device = device if device == "cuda" and torch.cuda.is_available() else "cpu"
+        if self._device == "cuda":
+            # OpenMOSS upstream workaround: cuDNN SDPA breaks MossTTSDelay;
+            # keep flash / mem-efficient / math SDPA backends enabled.
+            torch.backends.cuda.enable_cudnn_sdp(False)
+            torch.backends.cuda.enable_flash_sdp(True)
+            torch.backends.cuda.enable_mem_efficient_sdp(True)
+            torch.backends.cuda.enable_math_sdp(True)
+
         quant = str(options.get("quantization", "bf16")).strip().lower()
         src, local_only = resolve_local_model_source(models_dir, model_key, hf_repo_id)
 
-        self._processor = AutoProcessor.from_pretrained(
-            src,
-            trust_remote_code=True,
-            local_files_only=local_only,
-        )
+        # MossTTSDelayProcessor.from_pretrained() forwards extra kwargs straight
+        # into ProcessorMixin.__init__(), which raises TypeError on
+        # `local_files_only`. Pass only `trust_remote_code` (and `codec_path`
+        # when the secondary audio tokenizer is pre-staged locally).
+        proc_kwargs: dict[str, Any] = {"trust_remote_code": True}
+        if secondary_hf_repo_id:
+            codec_src, codec_local = resolve_local_model_source(
+                models_dir, model_key, secondary_hf_repo_id, suffix="-secondary"
+            )
+            if codec_local:
+                proc_kwargs["codec_path"] = codec_src
+
+        self._processor = AutoProcessor.from_pretrained(src, **proc_kwargs)
+        if getattr(self._processor, "audio_tokenizer", None) is not None:
+            self._processor.audio_tokenizer = self._processor.audio_tokenizer.to(self._device)
+        cfg_sr = getattr(getattr(self._processor, "model_config", None), "sampling_rate", None)
+        if cfg_sr:
+            self.sample_rate = int(cfg_sr)
 
         load_kwargs: dict[str, Any] = {
             "trust_remote_code": True,
             "local_files_only": local_only,
+            "attn_implementation": "sdpa" if self._device == "cuda" else "eager",
         }
         if self._device == "cuda":
             load_kwargs["device_map"] = "auto"
@@ -105,6 +141,75 @@ class MossTTSDPlugin(TTSSidecarPlugin):
         self._model = AutoModel.from_pretrained(src, **load_kwargs)
         self._model.eval()
 
+    def _build_conversation(
+        self,
+        speakers: list[dict[str, Any]],
+        script: str,
+        *,
+        instructions: str | None,
+    ) -> tuple[list[list[dict[str, Any]]], str]:
+        import torch
+
+        inst = instructions.strip() if instructions and instructions.strip() else None
+        per_spk_wavs: list[Any | None] = []
+        prompt_text_parts: list[str] = []
+        valid_wavs: list[Any] = []
+        all_have_clips_and_transcripts = True
+
+        for idx, spk in enumerate(speakers):
+            clip_path = spk.get("voice_clip_path")
+            transcript = (spk.get("voice_clip_transcript") or "").strip()
+            if clip_path:
+                wav = _load_wav_mono_tensor(str(clip_path), self.sample_rate)
+                per_spk_wavs.append(wav)
+                valid_wavs.append(wav)
+                if transcript:
+                    prompt_text_parts.append(f"[S{idx + 1}] {transcript}")
+                else:
+                    all_have_clips_and_transcripts = False
+            else:
+                per_spk_wavs.append(None)
+                all_have_clips_and_transcripts = False
+
+        if not valid_wavs:
+            msg = self._processor.build_user_message(text=script, instruction=inst)
+            return [[msg]], "generation"
+
+        encoded_valid = self._processor.encode_audios_from_wav(
+            valid_wavs, sampling_rate=self.sample_rate
+        )
+        ref_iter = iter(encoded_valid)
+        per_spk_refs = [next(ref_iter) if w is not None else None for w in per_spk_wavs]
+
+        if all_have_clips_and_transcripts and prompt_text_parts:
+            concat_wav = torch.cat(valid_wavs, dim=-1)
+            prompt_codes = self._processor.encode_audios_from_wav(
+                [concat_wav], sampling_rate=self.sample_rate
+            )[0]
+            full_text = f"{' '.join(prompt_text_parts)} {script}"
+            return (
+                [
+                    [
+                        self._processor.build_user_message(
+                            text=full_text,
+                            reference=per_spk_refs,
+                            instruction=inst,
+                        ),
+                        self._processor.build_assistant_message(
+                            audio_codes_list=[prompt_codes]
+                        ),
+                    ]
+                ],
+                "continuation",
+            )
+
+        msg = self._processor.build_user_message(
+            text=script,
+            reference=per_spk_refs,
+            instruction=inst,
+        )
+        return [[msg]], "generation"
+
     def synthesize_dialogue(
         self,
         *,
@@ -122,49 +227,38 @@ class MossTTSDPlugin(TTSSidecarPlugin):
 
         # Chapter-length safety partition (~500 words ~= 3 min) to bound KV cache on 24 GB.
         windows = partition_dialogue_turns(merged, max_words=500)
-        ref_clips = [spk.get("voice_clip_path") for spk in speakers if spk.get("voice_clip_path")]
         pcm_parts: list[bytes] = []
 
         for win_turns in windows:
-            script = format_moss_script(speakers, win_turns, instructions=instructions)
-            proc_kwargs: dict[str, Any] = {"text": script, "return_tensors": "pt"}
-            if ref_clips:
-                proc_kwargs["prompt_audio"] = ref_clips
-            try:
-                inputs = self._processor(**proc_kwargs)
-            except TypeError:
-                proc_kwargs.pop("prompt_audio", None)
-                inputs = self._processor(**proc_kwargs)
-
-            if hasattr(inputs, "to"):
-                inputs = inputs.to(self._model.device)
-            elif isinstance(inputs, dict):
-                inputs = {
-                    k: v.to(self._model.device) if hasattr(v, "to") else v
-                    for k, v in inputs.items()
-                }
+            script = format_moss_script(speakers, win_turns)
+            conversations, mode = self._build_conversation(
+                speakers, script, instructions=instructions
+            )
+            batch = self._processor(conversations, mode=mode)
+            input_ids = batch["input_ids"].to(self._model.device)
+            attention_mask = batch["attention_mask"].to(self._model.device)
 
             with torch.inference_mode():
                 outputs = self._model.generate(
-                    **inputs,
-                    max_new_tokens=4096,
-                    temperature=1.1,
-                    top_p=0.9,
-                    top_k=50,
-                    repetition_penalty=1.1,
-                    do_sample=True,
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    max_new_tokens=2000,
+                    audio_temperature=1.1,
+                    audio_top_p=0.9,
+                    audio_top_k=50,
+                    audio_repetition_penalty=1.1,
                 )
 
-            if hasattr(self._processor, "decode_audio"):
-                waveform = self._processor.decode_audio(outputs)
-            elif hasattr(self._processor, "batch_decode"):
-                decoded = self._processor.batch_decode(outputs)
-                waveform = decoded[0] if isinstance(decoded, list) and decoded else decoded
-            elif hasattr(self._model, "decode_tokens_to_audio"):
-                waveform = self._model.decode_tokens_to_audio(outputs)
-            else:
-                raise PluginError("MOSS-TTSD processor/model exposes no audio decode method")
-
+            messages = self._processor.decode(outputs)
+            wavs = [
+                audio
+                for msg in (messages or [])
+                if msg is not None and getattr(msg, "audio_codes_list", None)
+                for audio in msg.audio_codes_list
+            ]
+            if not wavs:
+                raise PluginError("MOSS-TTSD returned no audio waveform")
+            waveform = wavs[0] if len(wavs) == 1 else torch.cat(wavs, dim=-1)
             pcm_parts.append(float_to_int16_pcm(waveform))
 
         return crossfade_pcm_int16(pcm_parts, self.sample_rate, fade_ms=30.0)

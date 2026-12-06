@@ -191,3 +191,108 @@ def test_vibevoice_format_script_and_1_5b_refusal() -> None:
             device="cuda",
             options={"repo_override": "some-org/VibeVoice-1.5B-Q8"},
         )
+
+
+def test_moss_ttsd_load_omits_local_files_only_from_auto_processor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: MossTTSDelayProcessor.from_pretrained() forwards extra kwargs
+    to ProcessorMixin.__init__(), which raises TypeError on `local_files_only`."""
+    import sys
+    import types
+
+    captured_proc_kwargs: dict[str, object] = {}
+
+    class _FakeAudioTok:
+        def to(self, device: str):
+            return self
+
+    class _FakeProcessor:
+        audio_tokenizer = _FakeAudioTok()
+        model_config = types.SimpleNamespace(sampling_rate=24000)
+
+        @classmethod
+        def from_pretrained(cls, src: str, **kwargs):
+            captured_proc_kwargs.update(kwargs)
+            if "local_files_only" in kwargs:
+                raise TypeError("Unexpected keyword argument local_files_only.")
+            return cls()
+
+    class _FakeModel:
+        def eval(self):
+            return self
+
+        @classmethod
+        def from_pretrained(cls, src: str, **kwargs):
+            return cls()
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoProcessor = _FakeProcessor  # type: ignore[attr-defined]
+    fake_transformers.AutoModel = _FakeModel  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    plugin = moss_ttsd.MossTTSDPlugin()
+    plugin.load(
+        model_key="moss-ttsd-8b",
+        hf_repo_id="OpenMOSS-Team/MOSS-TTSD-v1.0",
+        secondary_hf_repo_id="OpenMOSS-Team/MOSS-Audio-Tokenizer",
+        models_dir="/nonexistent",
+        device="cpu",
+        options={},
+    )
+    assert "local_files_only" not in captured_proc_kwargs
+    assert captured_proc_kwargs.get("trust_remote_code") is True
+
+
+def test_chatterbox_patches_missing_perth_watermarker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: setuptools>=82 removed pkg_resources, causing resemble-perth to
+    leave PerthImplicitWatermarker=None and Chatterbox.__init__ to crash with
+    TypeError: 'NoneType' object is not callable."""
+    import sys
+    import types
+
+    from live_stt.tts_plugins import chatterbox
+
+    class _DummyWM:
+        pass
+
+    fake_perth = types.ModuleType("perth")
+    fake_perth.PerthImplicitWatermarker = None  # type: ignore[attr-defined]
+    fake_perth.DummyWatermarker = _DummyWM  # type: ignore[attr-defined]
+
+    class _FakeMTL:
+        sr = 24000
+
+        @classmethod
+        def from_pretrained(cls, device: str):
+            # Emulates chatterbox.mtl_tts calling perth.PerthImplicitWatermarker()
+            assert fake_perth.PerthImplicitWatermarker is _DummyWM
+            fake_perth.PerthImplicitWatermarker()
+            return cls()
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_cb = types.ModuleType("chatterbox")
+    fake_cb_mtl = types.ModuleType("chatterbox.mtl_tts")
+    fake_cb_mtl.ChatterboxMultilingualTTS = _FakeMTL  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "perth", fake_perth)
+    monkeypatch.setitem(sys.modules, "chatterbox", fake_cb)
+    monkeypatch.setitem(sys.modules, "chatterbox.mtl_tts", fake_cb_mtl)
+
+    plugin = chatterbox.ChatterboxPlugin()
+    plugin.load(
+        model_key="chatterbox",
+        hf_repo_id="ResembleAI/chatterbox",
+        secondary_hf_repo_id=None,
+        models_dir="/nonexistent",
+        device="cpu",
+        options={},
+    )
+    assert plugin.sample_rate == 24000
