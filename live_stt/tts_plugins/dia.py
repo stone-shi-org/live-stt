@@ -97,7 +97,9 @@ class DiaPlugin(TTSSidecarPlugin):
         from transformers import AutoProcessor, DiaForConditionalGeneration
 
         self._device = device if device == "cuda" and torch.cuda.is_available() else "cpu"
-        dtype = torch.bfloat16 if self._device == "cuda" else torch.float32
+        # Use float16 on CUDA (verified on RTX 3090 with transformers 5.x;
+        # Dia-1.6B-0626 produces clean speech in fp16).
+        dtype = torch.float16 if self._device == "cuda" else torch.float32
         src, local_only = resolve_local_model_source(models_dir, model_key, hf_repo_id)
 
         self._processor = AutoProcessor.from_pretrained(src, local_files_only=local_only)
@@ -156,7 +158,7 @@ class DiaPlugin(TTSSidecarPlugin):
 
             inputs = self._processor(**proc_kwargs).to(self._device)
             prompt_len = (
-                int(inputs["decoder_input_ids"].shape[1]) if "decoder_input_ids" in inputs else 0
+                int(inputs["decoder_input_ids"].shape[1]) if "decoder_input_ids" in inputs else None
             )
             with torch.inference_mode():
                 outputs = self._model.generate(
@@ -168,9 +170,12 @@ class DiaPlugin(TTSSidecarPlugin):
                     top_k=45,
                 )
 
-            try:
+            if prompt_len:
                 decoded = self._processor.batch_decode(outputs, audio_prompt_len=prompt_len)
-            except TypeError:
+            else:
+                # Pass audio_prompt_len=None (not 0) when there is no audio
+                # prompt so DiaProcessor strips the BOS token properly before
+                # DAC decoding.
                 decoded = self._processor.batch_decode(outputs)
             if not decoded:
                 raise PluginError("Dia 1.6B returned empty audio output")

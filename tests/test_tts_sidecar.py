@@ -411,6 +411,7 @@ def test_sidecar_forwards_diarization_hf_token_as_hf_token(
     pcm, sr = mgr.synthesize_single(settings, spec, text="Token check", voice="tara")
     assert sr == 24000 and len(pcm) > 0
     assert captured_env.get("HF_TOKEN") == "hf_test_token_value"
+    assert captured_env.get("USE_HUB_KERNELS") == "0"
 
 
 def test_concurrent_retries_for_same_non_exclusive_model_do_not_double_reserve_vram(

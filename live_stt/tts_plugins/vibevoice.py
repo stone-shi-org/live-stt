@@ -77,11 +77,15 @@ class VibeVoicePlugin(TTSSidecarPlugin):
             trust_remote_code=True,
             local_files_only=local_only,
         )
+        fe_sr = getattr(getattr(self._processor, "feature_extractor", None), "sampling_rate", None)
+        if fe_sr:
+            self.sample_rate = int(fe_sr)
 
+        # Do NOT force attn_implementation="sdpa": VibeVoiceAcousticTokenizerModel
+        # does not support SDPA yet in transformers 5.x and raises ValueError.
         load_kwargs: dict[str, Any] = {
             "trust_remote_code": True,
             "local_files_only": local_only,
-            "attn_implementation": "sdpa",
         }
         if self._device == "cuda":
             load_kwargs["device_map"] = "auto"
@@ -110,6 +114,28 @@ class VibeVoicePlugin(TTSSidecarPlugin):
         self._model = model_cls.from_pretrained(src, **load_kwargs)
         self._model.eval()
 
+    def _build_conversation(
+        self,
+        speakers: list[dict[str, Any]],
+        turns: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        spk_role = {str(s["id"]): str(idx) for idx, s in enumerate(speakers)}
+        spk_clip = {str(s["id"]): s.get("voice_clip_path") for s in speakers}
+        seen: set[str] = set()
+        conversation: list[dict[str, Any]] = []
+        for turn in turns:
+            spk_id = str(turn["speaker"])
+            role = spk_role.get(spk_id)
+            if role is None:
+                raise PluginBadRequest(f"undeclared speaker {spk_id!r}")
+            content: list[dict[str, Any]] = [{"type": "text", "text": str(turn["text"])}]
+            clip = spk_clip.get(spk_id)
+            if clip and spk_id not in seen:
+                content.append({"type": "audio", "path": str(clip)})
+            seen.add(spk_id)
+            conversation.append({"role": role, "content": content})
+        return conversation
+
     def synthesize_dialogue(
         self,
         *,
@@ -127,22 +153,21 @@ class VibeVoicePlugin(TTSSidecarPlugin):
 
         # Chunk at ~2-4 min chapter length (~450 words) to avoid context drift.
         windows = partition_dialogue_turns(merged, max_words=450)
-        voice_samples = [spk.get("voice_clip_path") for spk in speakers if spk.get("voice_clip_path")]
         pcm_parts: list[bytes] = []
 
         for win_turns in windows:
-            script = format_vibevoice_script(speakers, win_turns)
-            proc_kwargs: dict[str, Any] = {"text": [script], "return_tensors": "pt"}
-            if voice_samples:
-                proc_kwargs["voice_samples"] = [voice_samples]
-            try:
-                inputs = self._processor(**proc_kwargs)
-            except TypeError:
-                proc_kwargs.pop("voice_samples", None)
-                inputs = self._processor(**proc_kwargs)
-
+            conversation = self._build_conversation(speakers, win_turns)
+            inputs = self._processor.apply_chat_template(
+                conversation,
+                return_dict=True,
+                tokenize=True,
+                add_generation_prompt=True,
+            )
             if hasattr(inputs, "to"):
-                inputs = inputs.to(self._model.device)
+                try:
+                    inputs = inputs.to(self._model.device, self._model.dtype)
+                except TypeError:
+                    inputs = inputs.to(self._model.device)
             elif isinstance(inputs, dict):
                 inputs = {
                     k: v.to(self._model.device) if hasattr(v, "to") else v
@@ -153,10 +178,12 @@ class VibeVoicePlugin(TTSSidecarPlugin):
                 outputs = self._model.generate(**inputs)
 
             waveform = getattr(outputs, "speech_outputs", None)
-            if isinstance(waveform, list) and waveform:
-                waveform = waveform[0]
             if waveform is None:
                 waveform = outputs
+            if isinstance(waveform, (list, tuple)) and waveform:
+                waveform = waveform[0]
+            if waveform is None:
+                raise PluginError("VibeVoice 7B returned no audio waveform")
             pcm_parts.append(float_to_int16_pcm(waveform))
 
         return crossfade_pcm_int16(pcm_parts, self.sample_rate, fade_ms=30.0)

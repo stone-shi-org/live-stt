@@ -23,7 +23,8 @@ from live_stt.tts_plugins.base import (
 SOH_TOKEN_ID = 128259  # Start of Human
 EOT_TOKEN_ID = 128009  # Llama end-of-turn
 EOH_TOKEN_ID = 128260  # End of Human
-SOA_TOKEN_ID = 128257  # Start of Audio
+SOAI_TOKEN_ID = 128261  # Start of AI
+SOA_TOKEN_ID = 128257  # Start of Audio / Speech
 EOS_TOKEN_ID = 128258  # End of Speech
 CODE_OFFSET = 128266
 CODES_PER_FRAME = 7
@@ -113,11 +114,18 @@ class OrpheusPlugin(TTSSidecarPlugin):
         import torch
 
         prompt = f"{voice}: {text}"
-        text_ids = self._tokenizer(prompt, return_tensors="pt", add_special_tokens=False).input_ids.to(
+        # Keep Llama BOS (128000) and append [EOT, EOH, SOAI, SOA] matching
+        # Canopy Labs' OrpheusModel._format_prompt() exact token framing;
+        # omitting BOS or SOAI/SOA causes hallucinated opening audio.
+        text_ids = self._tokenizer(prompt, return_tensors="pt", add_special_tokens=True).input_ids.to(
             self._device
         )
         start = torch.tensor([[SOH_TOKEN_ID]], dtype=torch.int64, device=self._device)
-        end = torch.tensor([[EOT_TOKEN_ID, EOH_TOKEN_ID]], dtype=torch.int64, device=self._device)
+        end = torch.tensor(
+            [[EOT_TOKEN_ID, EOH_TOKEN_ID, SOAI_TOKEN_ID, SOA_TOKEN_ID]],
+            dtype=torch.int64,
+            device=self._device,
+        )
         input_ids = torch.cat([start, text_ids, end], dim=1)
         attention_mask = torch.ones_like(input_ids)
 

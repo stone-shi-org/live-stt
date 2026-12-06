@@ -296,3 +296,68 @@ def test_chatterbox_patches_missing_perth_watermarker(monkeypatch: pytest.Monkey
         options={},
     )
     assert plugin.sample_rate == 24000
+
+
+def test_vibevoice_load_does_not_force_sdpa_and_builds_chat_conversation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: VibeVoiceAcousticTokenizerModel rejects attn_implementation='sdpa'
+    and VibeVoiceProcessor expects apply_chat_template(conversation, ...)."""
+    import sys
+    import types
+
+    captured_model_kwargs: dict[str, object] = {}
+
+    class _FakeProc:
+        feature_extractor = types.SimpleNamespace(sampling_rate=24000)
+
+        @classmethod
+        def from_pretrained(cls, src: str, **kwargs):
+            return cls()
+
+    class _FakeModel:
+        def eval(self):
+            return self
+
+        @classmethod
+        def from_pretrained(cls, src: str, **kwargs):
+            captured_model_kwargs.update(kwargs)
+            return cls()
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoProcessor = _FakeProc  # type: ignore[attr-defined]
+    fake_transformers.AutoModelForTextToWaveform = _FakeModel  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    plugin = vibevoice.VibeVoicePlugin()
+    plugin.load(
+        model_key="vibevoice-7b",
+        hf_repo_id="vibevoice/VibeVoice-7B-hf",
+        secondary_hf_repo_id=None,
+        models_dir="/nonexistent",
+        device="cpu",
+        options={},
+    )
+    assert "attn_implementation" not in captured_model_kwargs
+
+    conv = plugin._build_conversation(
+        [
+            {"id": "host_a", "voice_clip_path": "/tmp/a.wav"},
+            {"id": "host_b"},
+        ],
+        [
+            {"speaker": "host_a", "text": "Hello"},
+            {"speaker": "host_b", "text": "Hi"},
+            {"speaker": "host_a", "text": "Again"},
+        ],
+    )
+    assert conv == [
+        {"role": "0", "content": [{"type": "text", "text": "Hello"}, {"type": "audio", "path": "/tmp/a.wav"}]},
+        {"role": "1", "content": [{"type": "text", "text": "Hi"}]},
+        {"role": "0", "content": [{"type": "text", "text": "Again"}]},
+    ]

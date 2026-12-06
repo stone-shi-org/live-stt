@@ -941,6 +941,9 @@ class TTSSidecarManager:
         env = os.environ.copy()
         env["HF_HOME"] = _writable_hf_home(settings)
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        # transformers>=5.x auto-downloads Hub Triton/Liger kernels by default,
+        # which invoke Triton's C-compiler JIT (`gcc` is absent in python:3.12-slim).
+        env.setdefault("USE_HUB_KERNELS", "0")
         # Forward configured Hugging Face token (e.g. LSTT_DIARIZATION_HF_TOKEN
         # or runtime Settings override) so gated TTS repos such as
         # canopylabs/orpheus-3b-0.1-ft authenticate automatically without

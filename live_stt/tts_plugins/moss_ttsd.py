@@ -106,7 +106,23 @@ class MossTTSDPlugin(TTSSidecarPlugin):
             if codec_local:
                 proc_kwargs["codec_path"] = codec_src
 
-        self._processor = AutoProcessor.from_pretrained(src, **proc_kwargs)
+        try:
+            self._processor = AutoProcessor.from_pretrained(src, **proc_kwargs)
+        except TypeError as exc:
+            if "Unexpected keyword argument" not in str(exc):
+                raise
+            # transformers 5.x's AutoProcessor.from_pretrained injects kwargs
+            # such as `revision="main"`, which MossTTSDelayProcessor forwards
+            # verbatim into ProcessorMixin.__init__(). Load the remote
+            # processor class directly to bypass AutoProcessor's kwarg injection.
+            from transformers import AutoConfig
+            from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+            cfg = AutoConfig.from_pretrained(src, trust_remote_code=True)
+            auto_map = getattr(cfg, "auto_map", None) or {}
+            proc_ref = auto_map.get("AutoProcessor") or "processing_moss_tts.MossTTSDelayProcessor"
+            proc_cls = get_class_from_dynamic_module(proc_ref, src)
+            self._processor = proc_cls.from_pretrained(src, **proc_kwargs)
         if getattr(self._processor, "audio_tokenizer", None) is not None:
             self._processor.audio_tokenizer = self._processor.audio_tokenizer.to(self._device)
         cfg_sr = getattr(getattr(self._processor, "model_config", None), "sampling_rate", None)
