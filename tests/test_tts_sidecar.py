@@ -411,3 +411,42 @@ def test_sidecar_forwards_diarization_hf_token_as_hf_token(
     pcm, sr = mgr.synthesize_single(settings, spec, text="Token check", voice="tara")
     assert sr == 24000 and len(pcm) > 0
     assert captured_env.get("HF_TOKEN") == "hf_test_token_value"
+
+
+def test_concurrent_retries_for_same_non_exclusive_model_do_not_double_reserve_vram(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: 3 concurrent requests for orpheus-3b (9500 MiB each) on a 24 GB
+    card during a slow cold load previously stacked 3x9500=28500 MiB of in-flight
+    VRAM reservations for ONE shared sidecar process and failed the 3rd with
+    'insufficient VRAM: 5126MB free, 11957MB required'."""
+    settings, log_path = _seed_active_engines(tmp_path, monkeypatch, free_vram_mb=24126)
+    monkeypatch.setenv("FAKE_TTS_LOAD_DELAY", "0.25")
+    monkeypatch.setenv("FAKE_TTS_SYNTH_DELAY", "0.1")
+
+    mgr = tts_sidecar.get_manager()
+    spec = tts_models.resolve("orpheus-3b")
+
+    results: list[tuple[int, int]] = []
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            pcm, sr = mgr.synthesize_single(settings, spec, text=f"Retry {idx}", voice="tara")
+            results.append((len(pcm), sr))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+        time.sleep(0.03)
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors, errors
+    assert len(results) == 3
+    assert all(n > 0 and sr == 24000 for n, sr in results)
+    # Exactly ONE sidecar process was spawned and reused across all 3 requests
+    events = _read_events(log_path)
+    assert sum(1 for e in events if e["event"] == "start") == 1

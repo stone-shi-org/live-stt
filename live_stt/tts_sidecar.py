@@ -545,40 +545,16 @@ class TTSSidecarManager:
         spec: TTSModelSpec,
         runtime: tuple[str, str],
     ) -> tuple[_TTSJob, _SidecarProc, vram.Admission | None]:
-        """Acquire VRAM admission + ready non-exclusive sidecar.
+        """Acquire the single sidecar turn, VRAM admission, and ready non-exclusive sidecar.
 
-        Over-budget concurrent bursts fail immediately via ``vram.admit()`` with
-        ``TTSSidecarVramBusy`` (503 + Retry-After) instead of queueing into OOM.
+        Because at most one GPU TTS sidecar process exists at a time and requests
+        to it are serialized, VRAM admission runs once this job owns the turn
+        rather than once per queued waiter -- preventing concurrent retries for
+        the same model (e.g. while a cold HF download is in progress) from
+        stacking duplicate full-weight reservations and triggering false 503s.
+        Over-budget requests still fail immediately via ``vram.admit()`` with
+        ``TTSSidecarVramBusy`` (503 + Retry-After) before spawning.
         """
-        with self._cond:
-            already_warm = (
-                self._proc is not None
-                and self._alive_locked()
-                and self._proc.model_key == spec.key
-                and not self._running
-                and not self._loading
-            )
-            # If a DIFFERENT sidecar is currently busy/loading, check VRAM
-            # without claiming warm so over-budget bursts reject cleanly.
-            other_busy = bool(self._running or self._loading) and (
-                self._loading_model_key != spec.key
-                and (self._proc is None or self._proc.model_key != spec.key)
-            )
-            if other_busy:
-                already_warm = False
-
-        admission = vram.admit(
-            settings,
-            model_key=spec.key,
-            model_mb=spec.measured_peak_vram_mb,
-            fallback_mb=settings.tts_vram_mb,
-            already_warm=already_warm,
-        )
-        if admission.free_mb is not None:
-            metrics.gpu_free_vram_mb.set(admission.free_mb)
-        if not admission.ok:
-            raise TTSSidecarVramBusy(admission.message(spec.key))
-
         job = _TTSJob(
             id=next(self._ids),
             engine=spec.engine,
@@ -587,12 +563,8 @@ class TTSSidecarManager:
             deadline=time.monotonic() + float(settings.tts_exclusive_job_timeout_sec),
             budget_sec=float(settings.tts_exclusive_job_timeout_sec),
         )
-        try:
-            proc = self._ensure_loaded_non_exclusive(job, settings, spec, runtime)
-            return job, proc, admission
-        except BaseException:
-            admission.release()
-            raise
+        proc, admission = self._ensure_loaded_non_exclusive(job, settings, spec, runtime)
+        return job, proc, admission
 
     def _ensure_loaded_non_exclusive(
         self,
@@ -600,9 +572,10 @@ class TTSSidecarManager:
         settings: Any,
         spec: TTSModelSpec,
         runtime: tuple[str, str],
-    ) -> _SidecarProc:
+    ) -> tuple[_SidecarProc, vram.Admission]:
         while True:
             old: _SidecarProc | None = None
+            warm_proc: _SidecarProc | None = None
             with self._cond:
                 while self._running or self._loading:
                     if time.monotonic() >= job.deadline:
@@ -610,30 +583,68 @@ class TTSSidecarManager:
                     self._cond.wait(timeout=min(_WAIT_POLL_SEC, max(0.05, job.deadline - time.monotonic())))
 
                 if self._proc is not None and self._alive_locked() and self._proc.model_key == spec.key:
+                    # Claim the running slot before releasing _cond so no other
+                    # thread or idle-eviction timer can kill self._proc while
+                    # vram.admit() checks free VRAM.
                     self._running[job.id] = job
                     self._cancel_idle_locked()
                     self._idle_since = None
                     self._update_metrics_locked()
                     self._cond.notify_all()
-                    return self._proc
+                    warm_proc = self._proc
+                else:
+                    self._loading = True
+                    self._loading_engine = spec.engine
+                    self._loading_model_key = spec.key
+                    self._loading_exclusive = False
+                    self._load_preempted = False
+                    if self._proc is not None:
+                        old = self._detach_locked("model_switch")
+                    self._update_metrics_locked()
 
-                self._loading = True
-                self._loading_engine = spec.engine
-                self._loading_model_key = spec.key
-                self._loading_exclusive = False
-                self._load_preempted = False
-                if self._proc is not None:
-                    old = self._detach_locked("model_switch")
-                self._update_metrics_locked()
+            if warm_proc is not None:
+                admission = vram.admit(
+                    settings,
+                    model_key=spec.key,
+                    model_mb=spec.measured_peak_vram_mb,
+                    fallback_mb=settings.tts_vram_mb,
+                    already_warm=True,
+                )
+                if admission.free_mb is not None:
+                    metrics.gpu_free_vram_mb.set(admission.free_mb)
+                if not admission.ok:
+                    with self._cond:
+                        self._running.pop(job.id, None)
+                        self._after_job_locked(settings)
+                    raise TTSSidecarVramBusy(admission.message(spec.key))
+                return warm_proc, admission
 
-            if old is not None:
-                self._terminate(old)
-
+            # Cold load (or model switch): terminate any prior sidecar first so
+            # its VRAM is freed before admission checks the card, then admit
+            # before spawning the new sidecar.
+            admission = None
             try:
+                if old is not None:
+                    self._terminate(old)
+
+                admission = vram.admit(
+                    settings,
+                    model_key=spec.key,
+                    model_mb=spec.measured_peak_vram_mb,
+                    fallback_mb=settings.tts_vram_mb,
+                    already_warm=False,
+                )
+                if admission.free_mb is not None:
+                    metrics.gpu_free_vram_mb.set(admission.free_mb)
+                if not admission.ok:
+                    raise TTSSidecarVramBusy(admission.message(spec.key))
+
                 proc = self._spawn_and_wait_ready(
                     settings, spec, runtime, admission=None, deadline=job.deadline
                 )
-            finally:
+            except BaseException:
+                if admission is not None:
+                    admission.release()
                 with self._cond:
                     self._loading = False
                     self._loading_engine = None
@@ -641,16 +652,24 @@ class TTSSidecarManager:
                     self._loading_exclusive = False
                     self._update_metrics_locked()
                     self._cond.notify_all()
+                raise
 
-            if proc is not None:
-                with self._cond:
-                    if self._proc is proc and self._alive_locked():
-                        self._running[job.id] = job
-                        self._cancel_idle_locked()
-                        self._idle_since = None
-                        self._update_metrics_locked()
-                        self._cond.notify_all()
-                        return proc
+            with self._cond:
+                self._loading = False
+                self._loading_engine = None
+                self._loading_model_key = None
+                self._loading_exclusive = False
+                if proc is not None and self._proc is proc and self._alive_locked():
+                    self._running[job.id] = job
+                    self._cancel_idle_locked()
+                    self._idle_since = None
+                    self._update_metrics_locked()
+                    self._cond.notify_all()
+                    return proc, admission
+                self._update_metrics_locked()
+                self._cond.notify_all()
+            if admission is not None:
+                admission.release()
 
     def _execute_non_exclusive(
         self,
