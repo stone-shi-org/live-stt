@@ -6,8 +6,16 @@
 #
 # Isolated venv protects the server and other TTS engines from chatterbox-tts's
 # stricter transitive dependency pins.
-torch>=2.5.0
-torchaudio>=2.5.0
-chatterbox-tts>=0.1.2
+#
+# Pin torch/torchaudio to match chatterbox-tts>=0.1.7's own pins and require
+# >=0.1.7 so pip resolves torch 2.6.0+cu126 directly without backtracking into
+# chatterbox-tts<=0.1.6 (which pins numpy<1.26.0, triggering an sdist build of
+# numpy 1.25.2 whose setuptools<60 build backend fails on Python 3.12 with
+# "BackendUnavailable: Cannot import 'setuptools.build_meta'").
+torch==2.6.0; python_version < "3.14"
+torch>=2.9.0; python_version >= "3.14"
+torchaudio==2.6.0; python_version < "3.14"
+torchaudio>=2.9.0; python_version >= "3.14"
+chatterbox-tts>=0.1.7
 soundfile>=0.12.1
 huggingface_hub>=0.26.0

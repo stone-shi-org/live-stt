@@ -124,3 +124,23 @@ def test_gpu_tts_backends_are_registered_as_opt_in_python_venvs() -> None:
         if (repo_root / "requirements-tts-kokoro.txt").is_file():
             assert (repo_root / req_file).is_file(), f"missing {req_file}"
         assert available_flavors(engine) == ["cuda"]
+
+
+def test_chatterbox_requirements_avoid_py312_numpy_backtrack() -> None:
+    """Regression: chatterbox-tts<=0.1.6 pins numpy<1.26.0 (no Python 3.12 wheel;
+    sdist build fails with BackendUnavailable: Cannot import 'setuptools.build_meta').
+    Unpinned torch>=2.5.0 caused pip to pick newer torch first and backtrack into
+    chatterbox-tts 0.1.6 before backtracking torch."""
+    from pathlib import Path
+
+    req_file = Path(__file__).resolve().parent.parent / "requirements-tts-chatterbox.txt"
+    if not req_file.is_file():
+        pytest.skip("requirements-tts-chatterbox.txt not shipped in test-unit image")
+    lines = [
+        line.strip()
+        for line in req_file.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert any(line.startswith("chatterbox-tts>=0.1.7") or line.startswith("chatterbox-tts==0.1.7") for line in lines)
+    assert any(line.startswith("torch==2.6.0") for line in lines)
+    assert any(line.startswith("torchaudio==2.6.0") for line in lines)
